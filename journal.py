@@ -25,20 +25,35 @@ def consume():
                 "INSERT INTO products VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 (i, *p[:3]),
             )
+        if os.getenv("FLUXORA_CLOUD") and not r.exists("sql:restored"):
+            stock = [20] * len(catalog)
+            for (items,) in conn.execute("SELECT items FROM demo_orders"):
+                for sku in items:
+                    stock[sku] = max(0, stock[sku] - 1)
+            r.hset("market", "stock", json.dumps(stock))
+            for arm, kind, n, total in conn.execute(
+                "SELECT variant,kind,count(*),sum(revenue) FROM experiment_results GROUP BY variant,kind"
+            ):
+                r.hset("metrics", arm + kind, n)
+                if kind == "purchase":
+                    r.hset("metrics", arm + "revenue", total)
+            r.set("sql:restored", 1)
+        r.set("sql:ready", 1)
         while True:
             for _, batch in r.xread({"ledger": "0-0"}, count=100, block=1000):
                 for mid, entry in batch:
                     e = json.loads(entry["data"])
+                    log_id = e.get("event_id", mid)
                     with conn.transaction():
                         for i, old, new, reason in e["changes"]:
                             conn.execute(
                                 "INSERT INTO pricing_history(event_id,sku,old_price,new_price,reason) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                                (mid, i, old, new, reason),
+                                (log_id, i, old, new, reason),
                             )
                             conn.execute(
                                 "INSERT INTO fairness_logs(event_id,sku,within_cap) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
                                 (
-                                    mid,
+                                    log_id,
                                     i,
                                     abs(new - catalog[i][2])
                                     <= 0.1 * catalog[i][2] + 0.5,
@@ -53,15 +68,23 @@ def consume():
                             revenue = e["total"] if e["kind"] == "purchase" else 0
                             conn.execute(
                                 "INSERT INTO experiment_results(event_id,variant,kind,revenue) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                                (mid, e["arm"], e["kind"], revenue),
+                                (log_id, e["arm"], e["kind"], revenue),
                             )
                             if e["kind"] == "purchase":
                                 conn.execute(
                                     "INSERT INTO demo_orders(event_id,session_id,items,total) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                                    (mid, e["sid"], json.dumps(e["items"]), revenue),
+                                    (log_id, e["sid"], json.dumps(e["items"]), revenue),
                                 )
                     r.xdel("ledger", mid)
+                    r.incr("sql:written")
 
 
 if __name__ == "__main__":
-    consume()
+    import time
+
+    while True:
+        try:
+            consume()
+        except psycopg.OperationalError:
+            print("Reconnecting PostgreSQL journal", flush=True)
+            time.sleep(2)

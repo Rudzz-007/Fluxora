@@ -7,17 +7,9 @@ categories = list(dict.fromkeys(p[1] for p in catalog))
 
 
 def worker():
-    affinity = json.load(open("weights.json"))["affinity"]
-    import torch, numpy as np
-    from xgboost import XGBRegressor
+    from portable import scores as predict, change, weights
 
-    torch.set_num_threads(1)
-    from train import GRU4Rec
-
-    net = GRU4Rec().eval()
-    net.load_state_dict(torch.load("next.pt", weights_only=True))
-    tree = XGBRegressor(n_jobs=1)
-    tree.load_model("price.json")
+    affinity = weights["affinity"]
     db = redis.Redis.from_url(url, decode_responses=True)
     import asyncio, broker
 
@@ -82,21 +74,14 @@ def worker():
             if kind in ("view", "cart", "purchase"):
                 field = arm + kind
                 metrics[field] = int(metrics.get(field, 0)) + 1
+        history = history[-2000:]
         demand = [sum(w for _, j, w in history if j == i) for i in range(len(stock))]
         delta = [
             int(v or 0) for v in db.hmget("competitor_delta", list(range(len(stock))))
         ]
-        changes = tree.predict(np.array([demand, stock, delta]).T).clip(-10, 10)
-        prices = [
-            round(p[2] * (1 + round(float(changes[i])) / 100))
-            for i, p in enumerate(catalog)
-        ]
-        with torch.no_grad():
-            scores = (
-                net(torch.tensor([seq]))[0, -1].softmax(0).tolist()
-                if seq
-                else [0] * len(stock)
-            )
+        changes = [change(*args) for args in zip(demand, stock, delta)]
+        prices = [round(p[2] * (1 + changes[i] / 100)) for i, p in enumerate(catalog)]
+        scores = predict(tuple(seq))
         rank = sorted(
             range(len(stock)),
             key=lambda i: (
@@ -126,6 +111,7 @@ def worker():
                     "data": json.dumps(
                         dict(
                             event,
+                            event_id=cursor,
                             kind="rejected" if error else kind,
                             changes=changes,
                         )

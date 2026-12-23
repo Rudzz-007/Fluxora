@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from engine import url, catalog, redis
 
 db = redis.asyncio.Redis.from_url(url, decode_responses=True)
+import os
 from contextlib import asynccontextmanager
 import broker
 from aiokafka.errors import KafkaError
@@ -160,6 +161,10 @@ async def health():
         )
         if ok and partitions == {0}:
             return dict(
+                postgres=bool(await db.exists("sql:ready")),
+                storage="temporary" if os.getenv("LOCAL_PG") else "external",
+                journaled=int(await db.get("sql:written") or 0),
+                pendingWrites=await db.xlen("ledger"),
                 redis=True,
                 kafka=True,
                 topic=broker.topic,
@@ -195,5 +200,40 @@ async def analytics():
         experiments=await db.hgetall("metrics"),
     )
 
+
+if os.getenv("FLUXORA_CLOUD"):
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import JSONResponse
+
+    @app.middleware("http")
+    async def limit(request, call_next):
+        if request.method == "POST":
+            size = request.headers.get("content-length", "")
+            if not size.isdigit() or int(size) > 8192:
+                return JSONResponse({"detail": "Invalid body size"}, status_code=413)
+            key = "rate:" + str(int(time.time() // 60))
+            count = await db.incr(key)
+            if count == 1:
+                await db.expire(key, 120)
+            if count > 600:
+                return JSONResponse(
+                    {"detail": "Demo capacity reached"}, status_code=429
+                )
+            if (
+                request.headers.get("content-type", "").split(";")[0]
+                != "application/json"
+            ):
+                return JSONResponse({"detail": "JSON required"}, status_code=415)
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["https://fluxora-709g.onrender.com"],
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
 
 app.mount("/", StaticFiles(directory="dist", html=True))

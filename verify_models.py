@@ -38,3 +38,9 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     assert np.allclose(rec, reference, atol=1e-5)
     assert np.array_equal(np.round(tree.predict(market).clip(-10, 10)), price)
+
+import portable
+
+assert np.allclose([portable.scores(tuple(row)) for row in seq], reference, atol=1e-5)
+assert np.array_equal([portable.change(*row) for row in market], price)
+print("Portable model parity passed")

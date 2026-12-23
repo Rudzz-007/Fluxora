@@ -71,3 +71,9 @@ For disposable integration tests on Linux install pgserver, locust and redis-ser
 The integration suite ran with Apache Kafka 3.9.1 in KRaft mode, Java 21, Redis 6.2, PostgreSQL 16, CPU PyTorch and Python 3.12. Topic creation ran twice successfully. A fresh consumer group replayed the log without changing stock or experiment counts. PostgreSQL showed one demo order. Locust recorded 1,880 requests from 12 users in 15 seconds with no failures. The event endpoint had a 70 ms p99. These results describe a local test, not production capacity.
 
 Docker Compose v2.36.2 validated the configuration. The container build and startup require a Docker engine and remain unverified. The Compose stack uses Redis 7. The existing hosted browser demo remains independent of this local stack.
+
+## Render demo service
+
+Use cloud/Dockerfile and repository root context, with /api/v1/health as the readiness path. Only the FastAPI port is public. The single-instance Docker demo binds Apache Kafka (KRaft), Redis and any embedded PostgreSQL database to loopback. The API serves the storefront at /. The server uses portable.py to run the trained weights without loading training libraries. The local Compose layout stays available for independent services.
+
+For durable SQL records set DATABASE_URL to a dedicated PostgreSQL database via the host's secret settings. Without it, the demo uses temporary PostgreSQL. Kafka, Redis and active sessions reset on restart. With external SQL, journaled orders and aggregate experiment counts restore stock and metrics. Unflushed events can be lost on interruption. Do not scale this demo horizontally. It is for simulated orders only.
