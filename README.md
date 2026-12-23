@@ -15,7 +15,7 @@ The first build installs Node packages and CPU PyTorch. Kafka uses KRaft and nee
 
 ## Check Kafka
 
-Open Live insights and choose Simulate 12 views. Watch the applied offset increase as the worker processes records. The backlog can return to zero immediately. With the app running, use these commands to check a single view, inspect the broker's committed offsets and read application logs.
+As an administrator, open Live insights and choose Simulate 12 views. Watch the applied offset increase as the worker processes records. The backlog can return to zero immediately. With the app running, use these commands to check a single view, inspect the broker's committed offsets and read application logs.
 
 ```sh
 docker compose exec api python smoke.py
@@ -27,22 +27,22 @@ The smoke test records one view and can influence pricing for one minute. Run `d
 
 ## Manual startup
 
-Use Python 3.12, CPU PyTorch, pip install -r requirements.txt, Redis on port 6381, and Apache Kafka 3.9.1 on port 9092. Set KAFKA_BOOTSTRAP_SERVERS and REDIS_URL for other addresses. Run python broker.py once. Start python engine.py and uvicorn api:app separately. To retain SQL records set DATABASE_URL to a PostgreSQL connection URI for the engine and run python journal.py with the same environment. Redis stores live state. Use one engine and one journal worker.
+Use Python 3.12, CPU PyTorch, pip install -r requirements.txt, Redis on port 6381, and Apache Kafka 3.9.1 on port 9092. Set KAFKA_BOOTSTRAP_SERVERS and REDIS_URL for other addresses. Run python broker.py once. Start python engine.py and uvicorn api:app separately. Set DATABASE_URL to a PostgreSQL connection URI for the API and engine and run python journal.py with the same environment. Redis stores live state. Use one engine and one journal worker.
 
-This demo omits production authentication, shipping and payment processing. Keep the broker private. It uses plaintext and replication factor one.
+This demo omits shipping and payment processing. Keep the broker private. It uses plaintext and replication factor one.
 
 ## Explore
 
 1. Open View in 3D and drag the headphones. The procedural concept model supports pause and resume.
 2. Choose interests and budget under Personalize. Shop all categories, sort by demand or price, save items and compare up to three using the scales icon.
-3. Open Live insights and select Simulate 12 views. The button generates synthetic activity in this session. Watch category affinity and demand change. Inspect Stride 01 in Pricing. Wait a minute for demand to expire.
+3. As an administrator, open Live insights and select Simulate 12 views. The button generates synthetic activity in this session. Watch category affinity and demand change. Inspect Stride 01 in Pricing. Wait a minute for demand to expire.
 4. Switch experiment variants to compare category ranking with session ranking. The results include manual changes and synthetic views. Counts are descriptive only.
 5. Place a demo order. Check My activity, inventory and experiment revenue. For a second server-side session use a separate browser profile.
 6. Simulate a competitor move with `docker compose exec redis redis-cli HSET competitor_delta 0 -8`. Undo with `docker compose exec redis redis-cli HDEL competitor_delta 0`. Inputs are manually supplied percentage points.
 
 ## Architecture
 
-The hosted static build in dist runs the exported GRU4Rec and XGBoost weights locally. Data belongs to the current browser origin. Use a single tab for this mode. The FastAPI root activates server mode, with live shared prices, counters and stock. Wishlist, comparison, client history and the last 100 chart samples use local storage in both modes.
+The Render storefront and FastAPI root use the shared API. A standalone copy served on a different host without server mode runs a separate local simulation. Account features require the API.
 
 React sends events to POST /event. FastAPI validates inputs, publishes to Apache Kafka and waits for the matching result. The worker updates features, applies a 60-second rolling demand window and a 60-second interest half-life, then atomically commits state, cursor, reply and optional SQL outbox. The journal projects outbox entries into PostgreSQL and removes them after commit. Price movement is capped at 10% before currency rounding. Sync runs every five seconds while visible. Kafka retains events for seven days by default. The Redis ledger stream buffers SQL writes independently of Kafka.
 
@@ -70,10 +70,30 @@ For disposable integration tests on Linux install pgserver, locust and redis-ser
 
 The integration suite ran with Apache Kafka 3.9.1 in KRaft mode, Java 21, Redis 6.2, PostgreSQL 16, CPU PyTorch and Python 3.12. Topic creation ran twice successfully. A fresh consumer group replayed the log without changing stock or experiment counts. PostgreSQL showed one demo order. Locust recorded 1,880 requests from 12 users in 15 seconds with no failures. The event endpoint had a 70 ms p99. These results describe a local test, not production capacity.
 
-Docker Compose v2.36.2 validated the configuration. The container build and startup require a Docker engine and remain unverified. The Compose stack uses Redis 7. The existing hosted browser demo remains independent of this local stack.
+Docker Compose v2.36.2 validated the configuration. The container build and startup require a Docker engine and remain unverified. The Compose stack uses Redis 7. Render runs a separate Docker deployment.
 
 ## Render demo service
 
 Use cloud/Dockerfile and repository root context, with /api/v1/health as the readiness path. Only the FastAPI port is public. The single-instance Docker demo binds Apache Kafka (KRaft), Redis and any embedded PostgreSQL database to loopback. The API serves the storefront at /. The server uses portable.py to run the trained weights without loading training libraries. The local Compose layout stays available for independent services.
 
 For durable SQL records set DATABASE_URL to a dedicated PostgreSQL database via the host's secret settings. Without it, the demo uses temporary PostgreSQL. Kafka, Redis and active sessions reset on restart. With external SQL, journaled orders and aggregate experiment counts restore stock and metrics. Unflushed events can be lost on interruption. Do not scale this demo horizontally. It is for simulated orders only.
+
+## Shopper accounts and admin access
+
+Use the profile icon to register with a username and a password of 12–128 characters. Sessions use revocable seven-day bearer tokens in sessionStorage. Closing the tab may require signing in again. The API stores Argon2id hashes and session token digests. Use HTTPS. There is no password recovery or verified email. A signed-in user can explicitly import guest items. Cart and wishlist mutations use PostgreSQL row locks and refresh on focus and every eight seconds. Demo checkout and bag removal are separate operations. Activity history and preferences are browser-local.
+
+To grant access, register first, open the profile icon and copy the Account ID. Only the database owner or an authorized operator should execute the following in the Fluxora database, substituting the UUID from that profile.
+
+```sql
+UPDATE flux_accounts SET is_admin = TRUE WHERE id = 'YOUR-ACCOUNT-UUID' RETURNING username;
+```
+
+Refresh and open Live insights. Set is_admin to FALSE to revoke access. No account receives privileges on signup. The analytics endpoint checks the role on every request. Public demo events still influence the shared market.
+
+Run python check_accounts.py with pgserver, httpx and fakeredis installed in addition to the API dependencies. It starts disposable PostgreSQL on loopback port 55439.
+
+## Real transaction data
+
+Daqing Chen, Online Retail, UCI Machine Learning Repository, https://doi.org/10.24432/C5BW33 (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/). Download https://archive.ics.uci.edu/static/public/352/online+retail.zip and run python train_retail.py online+retail.zip with openpyxl installed. Only aggregate learned weights and scores ship in retail.json.
+
+Positive-price purchases of distinct products from multi-product invoices are ordered chronologically. Fit smoothed log frequency ratios of relative price gaps within versus across invoices. A seeded split uses 14,645 earlier invoices and tests on 3,662 later ones. Pair selection accuracy is 55.52% with half credit for ties against a 50% chance baseline. This evaluates basket affinity on the source dataset. It does not measure improvement in Fluxora conversions. The server adds 0.04 times this score to recommendation ranking. GRU4Rec and XGBoost still use synthetic training data. The source lacks the inventory and competitor-price labels needed to validate pricing.

@@ -95,6 +95,16 @@ with tempfile.TemporaryDirectory() as tmp:
             len(c.get("recommendations/personalized?session_id=usr").json()["products"])
             == 28
         )
+        assert c.get("analytics/overview").status_code == 401
+        login = c.post(
+            "account/register", json=dict(username="tester", password=secret)
+        ).json()
+        c.headers["Authorization"] = "Bearer " + login["token"]
+        assert c.get("analytics/overview").status_code == 403
+        with psycopg.connect(uri) as conn:
+            conn.execute(
+                "UPDATE flux_accounts SET is_admin=true WHERE id=%s", (login["id"],)
+            )
         overview = c.get("analytics/overview").json()
         print(overview)
         assert overview["kafkaLag"] == 0 and overview["appliedOffset"] >= 100

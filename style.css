@@ -1308,3 +1308,8 @@ td {
     translate: none;
   }
 }
+.member{display:grid;gap:12px;background:#f4f6f8;border-radius:18px;padding:18px;margin:0 0 18px;color:#17202b}
+.member label,.member summary{font-size:13px;font-weight:700;cursor:pointer}
+.member input{box-sizing:border-box;width:100%;margin-top:5px;display:block;border:1px solid #cdd2dc;border-radius:10px;background:white;padding:12px;font-size:16px;font-weight:500}
+.member small{line-height:1.5}
+.member button:disabled{opacity:.55}

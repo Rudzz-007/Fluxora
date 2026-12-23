@@ -92,10 +92,13 @@ services:
   api:
     <<: *runtime
     ports: ["127.0.0.1:8000:8000"]
-    environment: *bus
+    environment:
+      <<: *bus
+      DATABASE_URL: *dsn
     depends_on:
       worker: {condition: service_healthy}
       journal: {condition: service_started}
+      postgres: {condition: service_healthy}
     healthcheck:
       test: ["CMD","python","-c","from urllib.request import urlopen;urlopen('http://127.0.0.1:8000/api/v1/health',timeout=4)"]
       interval: 10s

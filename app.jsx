@@ -41,7 +41,9 @@ import {
   Package,
   ChevronDown,
 } from "lucide-react";
+import {Account,useAccount,token} from "./account"
 function saved(key, base) {
+  if(token&&!["bag","likes"].includes(key)) key=sessionStorage.getItem("flux.uid")+"."+key
   const [v, change] = state(
     () => JSON.parse(localStorage.getItem("flux." + key) || "null") ?? base,
   );
@@ -54,7 +56,7 @@ import simulate from "./local";
 const money = (n) => "₹" + n.toLocaleString("en-IN"),
   cats = [...new Set(P.map((p) => p[1]))],
   ids = [1, 2, 3, 4, ...P.map((_, i) => i).filter((i) => i < 1 || i > 4)],
-  sid = localStorage.fluxsid || (localStorage.fluxsid = crypto.randomUUID()),
+  sid = token ? (sessionStorage.fluxsid ||= crypto.randomUUID()) : localStorage.fluxsid || (localStorage.fluxsid = crypto.randomUUID()),
   origin =
     location.hostname === "fluxora-709g.onrender.com"
       ? "https://fluxora-api-g2ej.onrender.com"
@@ -104,8 +106,8 @@ function App() {
     [query, search] = state(""),
     [cat, filter] = state("All"),
     [panel, open] = state(""),
-    [bag, cart] = saved("bag", []),
-    [likes, like] = saved("likes", []),
+    [guestBag, cart] = saved("bag", []),
+    [guestLikes, like] = saved("likes", []),
     [choice, choose] = saved("choice", []),
     [arm, group] = saved("arm", sid[0] < "8" ? "A" : "B"),
     [news, log] = saved("news", []),
@@ -123,6 +125,9 @@ function App() {
     [page, route] = state(location.hash.slice(1) || "store"),
     [step, next] = state(1),
     [available, toggle] = state(false);
+  const account=useAccount(origin,server,cart,like)
+  const bag=token?(account.user?.bag||[]):guestBag, likes=token?(account.user?.likes||[]):guestLikes
+  const blocked=!!token&&(!account.user||account.pending||busy)
   useEffect(() => {
     const navigate = () => {
       route(location.hash.slice(1) || "store");
@@ -252,14 +257,17 @@ function App() {
   }
   function add(i) {
     if (bag.filter((j) => i === j).length < s.stock[i]) {
+      if(token){if(blocked)return; account.change("add",[i]).then(ok=>ok&&send("cart",[i]));return}
       cart([...bag, i]);
       send("cart", [i]);
     }
   }
   function remove(i) {
+    if(token)return !blocked&&account.change("remove",[i]);
     cart(bag.filter((_, j) => j !== bag.indexOf(i)));
   }
   function fav(i) {
+    if(token)return !blocked&&account.change(likes.includes(i)?"unsave":"save",[],[i]);
     like(likes.includes(i) ? likes.filter((j) => i !== j) : [...likes, i]);
   }
   const picked = Object.keys(s.interest).length > 0;
@@ -309,6 +317,8 @@ function App() {
   const heart = (i) => (
     <button
       className="round"
+      disabled={blocked}
+      aria-pressed={likes.includes(i)}
       aria-label={"Save " + P[i][0]}
       onClick={() => fav(i)}
     >
@@ -377,10 +387,10 @@ function App() {
           </button>
           <button
             className="action"
-            aria-label="My activity"
+            aria-label="My account and activity" title={account.user?.username || "Sign in or register"}
             onClick={() => open("My activity")}
           >
-            <UserRound />
+            <UserRound />{account.user&&<b>{account.user.username[0].toUpperCase()}</b>}
           </button>
         </nav>
       </header>
@@ -390,10 +400,14 @@ function App() {
             Connecting to live prices and inventory…
           </small>
         )}
+        {!panel && account.issue && <p role="alert">{account.issue}</p>}
         {error && panel === "" && <p role="alert">{error}</p>}
 
         {page === "insights" ? (
-          <Metrics
+          server&&!account.user?.admin ? <section className="member"><h2>Administrator access required</h2>
+          <p>{account.user?"Your account does not have access to analytics.":"Sign in with an administrator account to see live insights."}</p>
+          <button className="dark" onClick={()=>open("My activity")}>{account.user?"My account":"Sign in"}</button></section> :
+        <Metrics
             {...{ s, news, arm, group, trace, send, view, server, origin }}
           />
         ) : (
@@ -603,7 +617,7 @@ function App() {
                       <button
                         className="round border"
                         disabled={
-                          bag.filter((x) => x === i).length >= s.stock[i]
+                          blocked || bag.filter((x) => x === i).length >= s.stock[i]
                         }
                         onClick={() => add(i)}
                         aria-label={"Add " + P[i][0]}
@@ -672,7 +686,7 @@ function App() {
         <footer>
           <b>Fluxora</b>
           <button onClick={() => browse()}>Shop all</button>
-          <button onClick={() => open("My activity")}>My activity</button>
+          <button onClick={() => open("My activity")}>{token?"My account":"Sign in / Register"}</button>
           <button onClick={() => (location.hash = "insights")}>
             Live insights
           </button>
@@ -699,6 +713,7 @@ function App() {
               <X />
             </button>
           </div>
+          {account.issue && <p role="alert">{account.issue}</p>}
           {error && <p role="alert">{error}</p>}
           {typeof panel === "number" && (
             <>
@@ -743,7 +758,7 @@ function App() {
                 className="dark"
                 disabled={
                   !s.stock[panel] ||
-                  bag.filter((i) => i === panel).length >= s.stock[panel]
+                  blocked || bag.filter((i) => i === panel).length >= s.stock[panel]
                 }
                 onClick={() => add(panel)}
               >
@@ -785,11 +800,11 @@ function App() {
                     heart(i)
                   ) : (
                     <>
-                      <button onClick={() => remove(i)}>
+                      <button disabled={blocked} onClick={() => remove(i)}>
                         <Minus size={16} />
                       </button>
                       {bag.filter((j) => j === i).length}
-                      <button onClick={() => add(i)}>
+                      <button disabled={blocked} onClick={() => add(i)}>
                         <Plus size={16} />
                       </button>
                     </>
@@ -803,7 +818,7 @@ function App() {
                   </p>
                   <button
                     className="dark"
-                    disabled={busy || !online}
+                    disabled={busy || !online || blocked}
                     onClick={async () => {
                       lock(true);
                       if (await send("purchase", bag, total)) {
@@ -811,7 +826,7 @@ function App() {
                           { date: new Date().toLocaleString(), total, bag },
                           ...orders,
                         ]);
-                        cart([]);
+                        if(token) await account.change("checkout",bag); else cart([]);
                         open("Order confirmed");
                       }
                       lock(false);
@@ -905,6 +920,7 @@ function App() {
           )}
           {panel === "My activity" && (
             <>
+              {server&&<Account {...{account,guestBag,guestLikes}}/>}
               <button
                 className="outlined"
                 onClick={() => {

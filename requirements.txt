@@ -8,3 +8,6 @@ xgboost-cpu==3.5.0
 httpx
 psycopg[binary]>=3.2,<4
 aiokafka==0.12.0
+
+argon2-cffi>=23.1,<26
+psycopg-pool>=3.2.4,<4

@@ -1,3 +1,7 @@
+import accounts
+from fastapi import Depends, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 import asyncio, json
 from typing import Literal, Annotated
 from fastapi import FastAPI, HTTPException, Query
@@ -14,6 +18,7 @@ from aiokafka.errors import KafkaError
 
 @asynccontextmanager
 async def lifespan(app):
+    await asyncio.to_thread(accounts.initialize)
     client = broker.producer()
     await client.start()
     app.state.publisher = client
@@ -22,9 +27,16 @@ async def lifespan(app):
     finally:
         await client.stop()
         await db.aclose()
+        accounts.pool.close()
 
 
 app = FastAPI(title="Fluxora Kafka API", lifespan=lifespan)
+app.include_router(accounts.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request: Request, exc):
+    return JSONResponse({"detail": "Invalid request fields."}, status_code=422)
 
 
 async def enqueue(event):
@@ -53,7 +65,9 @@ async def ingest(event: Event):
     for _ in range(500):
         reply = await db.get("reply:" + mid)
         if reply:
-            return json.loads(reply)
+            result = json.loads(reply)
+            result.pop("metrics", None)
+            return result
         await asyncio.sleep(0.004)
     raise HTTPException(503, "Worker timeout")
 
@@ -176,7 +190,7 @@ async def health():
 
 
 @app.get("/api/v1/analytics/overview")
-async def analytics():
+async def analytics(user=Depends(accounts.admin)):
     times = sorted(map(int, await db.lrange("latency", 0, 999)))
     now = time.time()
     offset = int(await db.get(broker.checkpoint) or -1)
@@ -233,7 +247,7 @@ if os.getenv("FLUXORA_CLOUD"):
         CORSMiddleware,
         allow_origins=["https://fluxora-709g.onrender.com"],
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Authorization"],
     )
 
 app.mount("/", StaticFiles(directory="dist", html=True))

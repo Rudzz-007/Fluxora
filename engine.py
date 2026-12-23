@@ -1,3 +1,4 @@
+import math
 import os, json, time
 import redis
 
@@ -10,6 +11,11 @@ def worker():
     from portable import scores as predict, change, weights
 
     affinity = weights["affinity"]
+    lift = json.load(open("retail.json"))["log_lift"]
+    retail = [
+        [0.04 * lift[min(5, int(abs(math.log2(a[2] / b[2])) * 2))] for b in catalog]
+        for a in catalog
+    ]
     db = redis.Redis.from_url(url, decode_responses=True)
     import asyncio, broker
 
@@ -87,6 +93,7 @@ def worker():
             key=lambda i: (
                 i == seq[-1] if seq else False,
                 -scores[i]
+                - (retail[seq[-1]][i] if seq else 0)
                 - (0.08 * affinity[seq[-1]][i] if seq else 0)
                 - interest.get(catalog[i][1], 0) * 0.15,
             ),
