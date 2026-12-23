@@ -97,3 +97,17 @@ Run python check_accounts.py with pgserver, httpx and fakeredis installed in add
 Daqing Chen, Online Retail, UCI Machine Learning Repository, https://doi.org/10.24432/C5BW33 (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/). Download https://archive.ics.uci.edu/static/public/352/online+retail.zip and run python train_retail.py online+retail.zip with openpyxl installed. Only aggregate learned weights and scores ship in retail.json.
 
 Positive-price purchases of distinct products from multi-product invoices are ordered chronologically. Fit smoothed log frequency ratios of relative price gaps within versus across invoices. A seeded split uses 14,645 earlier invoices and tests on 3,662 later ones. Pair selection accuracy is 55.52% with half credit for ties against a 50% chance baseline. This evaluates basket affinity on the source dataset. It does not measure improvement in Fluxora conversions. The server adds 0.04 times this score to recommendation ranking. GRU4Rec and XGBoost still use synthetic training data. The source lacks the inventory and competitor-price labels needed to validate pricing.
+
+## Bounded live test
+
+Run `python live_check.py https://YOUR-API-HOST` with httpx installed against an authorized deployment after startup. The script creates a temporary shopper, checks two sessions and admin denial, then sends 120 measured requests with up to four concurrent clients. It removes its test account on completion. Sync events affect session and latency counters. The test sends no purchases, product views or inventory changes.
+
+On 23 December 2026 all 120 requests returned HTTP 200 and passed payload checks. End-to-end timings include network and proxy latency.
+
+| Request | Count | Median | p95 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Prices | 40 | 240 ms | 310 ms | 2,636 ms |
+| Kafka session sync | 40 | 264 ms | 930 ms | 6,744 ms |
+| Account | 40 | 249 ms | 315 ms | 2,649 ms |
+
+An earlier 36-request run also passed, with a 9,711 ms maximum for sync. These small warm-service tests exclude startup time and do not establish production capacity, checkout throughput or a sub-200 ms p99.

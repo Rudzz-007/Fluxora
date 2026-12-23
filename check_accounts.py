@@ -94,6 +94,30 @@ with tempfile.TemporaryDirectory() as tmp:
         with accounts.pool.connection() as db:
             db.execute("UPDATE flux_accounts SET is_admin=true WHERE username='buyer'")
         assert c.get(base, headers=b).json()["admin"]
+        with accounts.pool.connection() as db:
+            db.execute("UPDATE flux_accounts SET is_admin=false WHERE username='buyer'")
+        assert c.get(analytics, headers=b).status_code == 403
+        for body in [
+            dict(action="unsave", likes=[7]),
+            dict(action="remove", bag=[0]),
+            dict(action="merge", likes=[1], bag=[10]),
+            dict(action="checkout", bag=[1, 2]),
+        ]:
+            c.post(base + "/change", headers=a, json=body).raise_for_status()
+        state = c.get(base, headers=b).json()
+        assert state["likes"] == [1] and sorted(state["bag"]) == list(range(3, 11))
+        assert (
+            c.post(
+                base + "/change", headers=b, json=dict(action="save", likes=[28])
+            ).status_code
+            == 422
+        )
+        assert (
+            c.post(
+                base + "/change", headers=b, json=dict(action="save", is_admin=True)
+            ).status_code
+            == 422
+        )
         c.post(base + "/logout", headers=a, json={}).raise_for_status()
         assert c.get(base, headers=a).status_code == 401
         assert c.get(base, headers=b).status_code == 200
@@ -104,10 +128,11 @@ with tempfile.TemporaryDirectory() as tmp:
             == 200
         )
         assert c.get(base, headers=d).status_code == 401
-        accounts.pool.close()
 
         print("Account checks passed")
     finally:
+        if "accounts" in globals():
+            accounts.pool.close()
         for proc in procs:
             proc.terminate()
             proc.wait()
