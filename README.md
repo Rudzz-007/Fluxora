@@ -1,1 +1,73 @@
-# Fluxora
+# Fluxora · Kafka edition
+
+An interactive storefront with 28 products, seven categories, a rotatable headphone model, saved shopping activity and a live analytics workspace. Demo purchases move inventory. No money moves.
+
+## Run the full stack
+
+Use Docker Desktop with Linux containers or Docker Engine with Compose v2 on Linux x86-64. On Windows extract the ZIP, open PowerShell in the folder containing compose.yaml and run
+
+```sh
+docker compose up --build -d
+docker compose ps -a
+```
+
+The first build installs Node packages and CPU PyTorch. Kafka uses KRaft and needs no ZooKeeper. The topic-init container should exit with code 0. When api is healthy, open [Fluxora](http://localhost:8000), [API docs](http://localhost:8000/docs) or [health](http://localhost:8000/api/v1/health). Only the app's loopback port is published. Use the local demo credentials only for this isolated environment. The Docker services share a single application image built by topic-init.
+
+## Check Kafka
+
+Open Live insights and choose Simulate 12 views. Watch the applied offset increase as the worker processes records. The backlog can return to zero immediately. With the app running, use these commands to check a single view, inspect the broker's committed offsets and read application logs.
+
+```sh
+docker compose exec api python smoke.py
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group fluxora-engine-v1
+docker compose logs --tail=60 kafka topic-init worker api journal
+```
+
+The smoke test records one view and can influence pricing for one minute. Run `docker compose down` to stop the stack. Named volumes retain Kafka, Redis and PostgreSQL data. This is a separate Compose project. No existing data is migrated.
+
+## Manual startup
+
+Use Python 3.12, CPU PyTorch, pip install -r requirements.txt, Redis on port 6381, and Apache Kafka 3.9.1 on port 9092. Set KAFKA_BOOTSTRAP_SERVERS and REDIS_URL for other addresses. Run python broker.py once. Start python engine.py and uvicorn api:app separately. To retain SQL records set DATABASE_URL to a PostgreSQL connection URI for the engine and run python journal.py with the same environment. Redis stores live state. Use one engine and one journal worker.
+
+This demo omits production authentication, shipping and payment processing. Keep the broker private. It uses plaintext and replication factor one.
+
+## Explore
+
+1. Open View in 3D and drag the headphones. The procedural concept model supports pause and resume.
+2. Choose interests and budget under Personalize. Shop all categories, sort by demand or price, save items and compare up to three using the scales icon.
+3. Open Live insights and select Simulate 12 views. The button generates synthetic activity in this session. Watch category affinity and demand change. Inspect Stride 01 in Pricing. Wait a minute for demand to expire.
+4. Switch experiment variants to compare category ranking with session ranking. The results include manual changes and synthetic views. Counts are descriptive only.
+5. Place a demo order. Check My activity, inventory and experiment revenue. For a second server-side session use a separate browser profile.
+6. Simulate a competitor move with `docker compose exec redis redis-cli HSET competitor_delta 0 -8`. Undo with `docker compose exec redis redis-cli HDEL competitor_delta 0`. Inputs are manually supplied percentage points.
+
+## Architecture
+
+The hosted static build in dist runs the exported GRU4Rec and XGBoost weights locally. Data belongs to the current browser origin. Use a single tab for this mode. The FastAPI root activates server mode, with live shared prices, counters and stock. Wishlist, comparison, client history and the last 100 chart samples use local storage in both modes.
+
+React sends events to POST /event. FastAPI validates inputs, publishes to Apache Kafka and waits for the matching result. The worker updates features, applies a 60-second rolling demand window and a 60-second interest half-life, then atomically commits state, cursor, reply and optional SQL outbox. The journal projects outbox entries into PostgreSQL and removes them after commit. Price movement is capped at 10% before currency rounding. Sync runs every five seconds while visible. Kafka retains events for seven days by default. The Redis ledger stream buffers SQL writes independently of Kafka.
+
+### Ordering and recovery
+
+The idempotent producer keys each message by session in fluxora.events.v1. One partition orders overlapping purchases across sessions. The fluxora-engine-v1 consumer group commits Kafka offsets after the Redis transaction. That transaction stores the last applied offset with the inventory and SQL outbox. Replaying an already applied offset skips its side effects. Separate HTTP submissions are separate events, so check order state before retrying a timed-out checkout. Keep Kafka and Redis volumes together. Recreating only one loses their shared checkpoint. The topic expects validated Fluxora messages only.
+
+## Additional routes
+
+- POST /api/v1/events and /api/v1/experiments/track accept session_id, integer sku from 0 through 27, event_type and optional variant. They return 202. Demo conversions go through the validated purchase flow.
+- GET /api/v1/recommendations/personalized?session_id=example returns ranked in-stock items.
+- POST /api/v1/users/onboarding accepts user_id, interests and shopping_preferences. Use the same anonymous ID for the session.
+- GET /api/v1/analytics/overview reports recent worker p99, Kafka lag in records, applied offset, worker heartbeat, active sessions, changes per second and experiment counts. GET /api/v1/health checks Kafka topic metadata, Redis and the worker heartbeat.
+- GET /get-price and GET /get-recommendations?sid=example expose cached results.
+
+## Training and validation
+
+With Node 22 and the Python dependencies installed, run npm ci, python train.py and npm run build to regenerate models and client. The compiled assets and weights are included. Training uses 12,500 synthetic sessions and 20,000 simulated market samples. Default similarity uses 384-dimensional hashed product text and cosine similarity. Set MINILM=1 after installing sentence-transformers to opt into the MiniLM download during training. This optional path was not tested.
+
+Run npm test to compare browser and Python inference and check synthetic pricing parity. The live fairness page measures price bounds. The paired cohort audit checks identical inputs and a deliberately unequal control. These tests cannot establish real-world demographic fairness.
+
+For disposable integration tests on Linux install pgserver, locust and redis-server in addition to the core dependencies. Set KAFKA_HOME to the extracted Apache Kafka 3.9.1 distribution with Java available, then run python integration.py. It starts isolated services on ports 19092, 19093, 6397, 55439 and 8288. Run test_api.py only with disposable state as it places a demo order.
+
+## Local verification
+
+The integration suite ran with Apache Kafka 3.9.1 in KRaft mode, Java 21, Redis 6.2, PostgreSQL 16, CPU PyTorch and Python 3.12. Topic creation ran twice successfully. A fresh consumer group replayed the log without changing stock or experiment counts. PostgreSQL showed one demo order. Locust recorded 1,880 requests from 12 users in 15 seconds with no failures. The event endpoint had a 70 ms p99. These results describe a local test, not production capacity.
+
+Docker Compose v2.36.2 validated the configuration. The container build and startup require a Docker engine and remain unverified. The Compose stack uses Redis 7. The existing hosted browser demo remains independent of this local stack.
