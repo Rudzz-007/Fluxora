@@ -55,7 +55,11 @@ const money = (n) => "₹" + n.toLocaleString("en-IN"),
   cats = [...new Set(P.map((p) => p[1]))],
   ids = [1, 2, 3, 4, ...P.map((_, i) => i).filter((i) => i < 1 || i > 4)],
   sid = localStorage.fluxsid || (localStorage.fluxsid = crypto.randomUUID()),
-  server = window.serverMode,
+  origin =
+    location.hostname === "fluxora-709g.onrender.com"
+      ? "https://fluxora-api-g2ej.onrender.com"
+      : "",
+  server = Boolean(window.serverMode || origin),
   Context = createContext();
 const slides = [0, 10, 3],
   titles = ["Sonic Pro", "Stride 01", "Frame S"],
@@ -81,7 +85,21 @@ function reset(e) {
   e.currentTarget.style.cssText = "";
 }
 function App() {
-  const [s, set] = state(() => simulate({ kind: "sync", items: [] })),
+  const [online, connect] = state(!server),
+    syncing = useRef(false);
+  const [s, set] = state(() =>
+      server
+        ? {
+            prices: P.map((p) => p[2]),
+            stock: P.map(() => 20),
+            rank: ids,
+            metrics: {},
+            interest: {},
+            demand: P.map(() => 0),
+            velocity: 0,
+          }
+        : simulate({ kind: "sync", items: [] }),
+    ),
     [slide, show] = state(0),
     [query, search] = state(""),
     [cat, filter] = state("All"),
@@ -132,13 +150,16 @@ function App() {
         let result;
         const start = performance.now();
         if (server) {
-          let r = await fetch("/event", {
+          let r = await fetch(origin + "/event", {
+            signal: AbortSignal.timeout(90000),
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(data),
           });
           if (!r.ok) throw Error();
           result = await r.json();
+          connect(true);
+          warn("");
         } else result = simulate(data);
         set(result);
         const at = Date.now();
@@ -176,15 +197,29 @@ function App() {
         return true;
       })
       .catch(() => {
-        warn("Engine unavailable. Check the worker before trying again.");
+        connect(false);
+        warn(
+          kind === "purchase"
+            ? "Order unconfirmed. Check before retrying."
+            : "Connecting to the live store…",
+        );
         return false;
       });
     return queue;
   }
   useEffect(() => {
-    send("sync");
+    async function sync() {
+      if (syncing.current) return;
+      syncing.current = true;
+      try {
+        await send("sync");
+      } finally {
+        syncing.current = false;
+      }
+    }
+    sync();
     let timer = setInterval(() => {
-      if (!document.hidden) send("sync");
+      if (!document.hidden) sync();
     }, 5000);
     return () => clearInterval(timer);
   }, []);
@@ -350,10 +385,17 @@ function App() {
         </nav>
       </header>
       <main>
+        {!online && !error && (
+          <small role="status" style={{ marginBottom: 10 }}>
+            Connecting to live prices and inventory…
+          </small>
+        )}
         {error && panel === "" && <p role="alert">{error}</p>}
 
         {page === "insights" ? (
-          <Metrics {...{ s, news, arm, group, trace, send, view, server }} />
+          <Metrics
+            {...{ s, news, arm, group, trace, send, view, server, origin }}
+          />
         ) : (
           <>
             {!query && page === "store" && (
@@ -761,7 +803,7 @@ function App() {
                   </p>
                   <button
                     className="dark"
-                    disabled={busy}
+                    disabled={busy || !online}
                     onClick={async () => {
                       lock(true);
                       if (await send("purchase", bag, total)) {

@@ -70,6 +70,7 @@ export default function Metrics({
   send,
   view,
   server,
+  origin = "",
 }) {
   const [tab, go] = useState(0),
     [sku, select] = useState(0),
@@ -79,7 +80,7 @@ export default function Metrics({
   React.useEffect(() => {
     if (!server) return;
     const read = () =>
-      fetch("/api/v1/analytics/overview")
+      fetch(origin + "/api/v1/analytics/overview")
         .then((r) => r.json())
         .then(measure)
         .catch(() => measure(null));
@@ -113,8 +114,10 @@ export default function Metrics({
         <div>
           <small className="live">
             <i />
-            {server ? "Apache Kafka · Redis · FastAPI" : "On-device inference"} ·
-            GRU4Rec + XGBoost
+            {server
+              ? "Apache Kafka · Redis · FastAPI"
+              : "On-device inference"}{" "}
+            · GRU4Rec + XGBoost
           </small>
           <h2>Live insights</h2>
         </div>
@@ -160,7 +163,14 @@ export default function Metrics({
       </div>
       {system && (
         <section>
-          <h3>Apache Kafka · {system.workerOnline ? "Worker online" : "Worker offline"}</h3><small>{system.kafkaTopic} · Partition 0 · Last applied offset {system.appliedOffset}</small>
+          <h3>
+            Apache Kafka ·{" "}
+            {system.workerOnline ? "Worker online" : "Worker offline"}
+          </h3>
+          <small>
+            {system.kafkaTopic} · Partition 0 · Last applied offset{" "}
+            {system.appliedOffset}
+          </small>
           <small>
             {system.activeSessions} active sessions · {system.repricingRate}{" "}
             changes/s · {system.kafkaLag} pending Kafka events ·{" "}
