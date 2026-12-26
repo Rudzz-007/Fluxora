@@ -13,10 +13,7 @@ def linear(name, x):
         if name == "head"
         else (f"gru.weight_{name}_l0", f"gru.bias_{name}_l0")
     )
-    return [
-        b + sum(a * y for a, y in zip(row, x))
-        for b, row in zip(weights[bias], weights[matrix])
-    ]
+    return [b + math.sumprod(row, x) for b, row in zip(weights[bias], weights[matrix])]
 
 
 def sigmoid(x):

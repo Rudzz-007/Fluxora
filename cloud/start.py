@@ -1,13 +1,13 @@
 """One instance for a public demo. Internal services bind only to loopback."""
 
-import asyncio, os, secrets, subprocess, sys, tempfile, shutil, time, socket, signal
+import os, secrets, subprocess, sys, tempfile, time, socket, signal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ["REDIS_URL"] = "redis://127.0.0.1:6381"
 os.environ["KAFKA_BOOTSTRAP_SERVERS"] = "127.0.0.1:9092"
 os.environ["FLUXORA_CLOUD"] = "1"
-import broker, redis
+
 
 children = []
 services = {}
@@ -154,15 +154,8 @@ def main(tmp):
     waitport(6381)
     supervise("journal", sys.executable, "journal.py")
     waitport(9092)
-    asyncio.run(broker.initialize())
-    db = redis.Redis.from_url(os.environ["REDIS_URL"])
-    for _ in range(150):
-        check()
-        if db.exists("sql:ready"):
-            break
-        time.sleep(0.5)
-    else:
-        raise RuntimeError("SQL journal failed to initialize")
+    subprocess.run([sys.executable, "-m", "cloud.bootstrap"], check=True, timeout=115)
+    check()
     supervise("engine", sys.executable, "engine.py")
     os.environ.setdefault("SQL_POOL_SIZE", "3")
     for port in ("8101", "8102"):

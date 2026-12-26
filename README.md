@@ -142,3 +142,27 @@ Use python phase2_check.py https://YOUR-API-HOST to check both upstreams, Redis,
 Docker Compose separates the gateway, two API containers, Kafka, Redis, Valkey, Postgres, journal and worker. The topic initializer exits after setup. Only the gateway publishes a loopback HTTP port. Run docker compose config --quiet before docker compose up --build -d. Use a fresh stack or drain pending legacy messages before switching. This multi-container layout has no automatic paid cloud provisioning.
 
 A local failure drill stopped one API, the journal and the worker in succession. All 20 health checks during API recovery succeeded. Removing the disposable cache left shopping events responsive. The local 100-stream paced test completed 500 events at 20 ms p95. The synchronized burst reached 2,634 ms p95. These are short local checks only. The public service still sleeps on the Free plan.
+
+## Phase 3 · 100-shopper performance checks
+
+Use Python 3.12 on an isolated Linux host with Java 17, Kafka 3.9.1 (set KAFKA_HOME), PostgreSQL 15 tools, redis-server and nginx on PATH. Run as an unprivileged user. Leave DATABASE_URL unset and use a clean shell without production credentials.
+
+```sh
+python -m pip install -r cloud/requirements.txt aiohttp httpx fakeredis
+python test_demand.py
+python -u soak_stack.py 1800
+```
+
+The local runner creates temporary PostgreSQL, Kafka and two Redis instances. It starts the deployment gateway and both APIs. Registration and ramp-up are outside the timed window. Each of 100 signed-in shoppers holds a live stream and acts every five seconds, staggered across the group. They browse, save items, refresh their profile and check out three times. Every checkout is repeated with its original key. The test compares receipts, purchase revenue and stock against PostgreSQL and checks for pending writes. The final runner also compares the Kafka end offset with the applied checkpoint. This is a demo checkout with no payments.
+
+For an authorized public deployment, `python -u stream_load.py https://YOUR-API-HOST 1800` opens streams in stages and reads a single market snapshot every five seconds across the group. It issues no shopping events. The four latency values are median, p95, p99 and maximum in milliseconds. Run the write workload only on disposable infrastructure.
+
+### Results on 26 December 2026
+
+See [aggregate measurements](performance/phase3.json). The 30-minute disposable run with the optimized engine completed 46,230 timed requests with no failures, 22.2 ms p95 overall and 55.9 ms p95 at checkout. All 300 receipts matched PostgreSQL. All 300 replay attempts were deduplicated. Inventory and revenue reconciled, and the journal finished empty.
+
+After the startup and cache concurrency adjustments, a seven-minute local repeat completed 11,007 timed requests with 28.3 ms p95 and no failures. Kafka and the SQL journal drained. In a separate stock race only one of 20 simultaneous requests won the last unit. The synchronized 300-request burst in test_phase1.py took 938 ms at p95, above the 500 ms target. Treat high burst latency as an open constraint.
+
+The public read test measured the preceding deployment (7deb31a). Local results exclude internet latency and Render resource limits. They cannot establish production checkout capacity or availability during a restart.
+
+Render sustained all 100 public streams for 30 minutes. Across 360 market reads, p95 was 217 ms, p99 was 673 ms and the slowest response took 5.223 seconds.

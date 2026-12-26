@@ -16,6 +16,15 @@ from engine import url, catalog, redis
 from shared_cache import SessionCache
 
 warm = SessionCache(len(catalog))
+# Leave one of four cache connections available for health probes. A flood of
+# cold sessions must not trip the cache outage fallback or exhaust the executor.
+cache_reads = asyncio.Semaphore(3)
+
+
+async def cached_session(sid):
+    async with cache_reads:
+        return await asyncio.to_thread(warm.get, sid)
+
 
 db = redis.asyncio.Redis.from_url(url, decode_responses=True)
 import os
@@ -195,7 +204,7 @@ async def storefront(sid: str = Query(pattern=r"^[a-zA-Z0-9-]{1,64}$")):
     if not online or not raw:
         raise HTTPException(503, "Store warming up")
     if not session and warm.client:
-        session = await asyncio.to_thread(warm.get, sid)
+        session = await cached_session(sid)
     decay = 0.5 ** (max(0, now - float(session.get("time", now))) / 60)
     return JSONResponse(
         dict(
@@ -271,7 +280,7 @@ async def price():
 async def recommendations(sid: str = Query(pattern=r"^[a-zA-Z0-9-]{1,64}$")):
     rank = await db.hget("session:" + sid, "rank")
     if not rank and warm.client:
-        rank = (await asyncio.to_thread(warm.get, sid)).get("rank")
+        rank = (await cached_session(sid)).get("rank")
     return json.loads(rank or "[]")
 
 

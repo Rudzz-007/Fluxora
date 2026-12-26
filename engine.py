@@ -23,6 +23,9 @@ def worker():
 
     cache = SessionCache(len(catalog))
     pool = inventory.worker_pool()
+    from demand import DemandWindow
+
+    window = DemandWindow(db, len(catalog))
     next_expiry = 0
 
     def process(event, cursor, offset, created_ms, backlog):
@@ -40,7 +43,6 @@ def worker():
         seq = json.loads(session.get("sequence", "[]"))
         activity = json.loads(session.get("activity", "[]"))
         interest = json.loads(session.get("interest", "{}"))
-        history = json.loads(market.get("history", "[]"))
         stock = json.loads(market.get("stock", "[20,20,20,20,20,20,20,20,20,20]"))
         stock = (stock + [20] * len(catalog))[: len(catalog)]
         prices = json.loads(market.get("prices", json.dumps([p[2] for p in catalog])))
@@ -77,7 +79,6 @@ def worker():
                 pipe.set(broker.checkpoint, offset)
                 pipe.execute()
                 return
-        history = [h for h in history if now - h[0] < 60]
         activity = [t for t in activity if now - t < 60]
         if not error and not duplicate and kind != "sync":
             if kind == "view":
@@ -97,16 +98,15 @@ def worker():
                 )
                 if kind not in ("prefer", "search"):
                     seq = (seq + [i])[-16:]
-                if kind in ("view", "cart", "purchase"):
-                    history.append([now, i, dict(view=1, cart=3, purchase=5)[kind]])
             if kind in ("view", "cart"):
                 field = arm + kind
                 metrics[field] = int(metrics.get(field, 0)) + 1
-        history = history[-2000:]
-        demand = [0] * len(stock)
-        for _, j, w in history:
-            demand[j] += w
-        next_expiry = history[0][0] + 60 if history else float("inf")
+        weight = (
+            0
+            if error or duplicate
+            else {"view": 1, "cart": 3, "purchase": 5}.get(kind, 0)
+        )
+        demand, next_expiry = window.update(pipe, now, items, weight)
         delta = [int(v or 0) for v in deltas]
         changes = [change(*args) for args in zip(demand, stock, delta)]
         prices = [round(p[2] * (1 + changes[i] / 100)) for i, p in enumerate(catalog)]
@@ -196,7 +196,6 @@ def worker():
             "market",
             mapping=dict(
                 stock=json.dumps(stock),
-                history=json.dumps(history),
                 prices=json.dumps(prices),
             ),
         )
