@@ -11,7 +11,7 @@ docker compose up --build -d
 docker compose ps -a
 ```
 
-The first build installs Node packages and CPU PyTorch. Kafka uses KRaft and needs no ZooKeeper. The topic-init container should exit with code 0. When api is healthy, open [Fluxora](http://localhost:8000), [API docs](http://localhost:8000/docs) or [health](http://localhost:8000/api/v1/health). Only the app's loopback port is published. Use the local demo credentials only for this isolated environment. The Docker services share a single application image built by topic-init.
+The first build installs Node packages and CPU PyTorch. Kafka uses KRaft and needs no ZooKeeper. The topic-init container should exit with code 0. When gateway is healthy, open [Fluxora](http://localhost:8000), [API docs](http://localhost:8000/docs) or [health](http://localhost:8000/api/v1/health). Only the app's loopback port is published. Use the local demo credentials only for this isolated environment. The Docker services share a single application image built by topic-init.
 
 ## Check Kafka
 
@@ -114,7 +114,7 @@ An earlier 36-request run also passed, with a 9,711 ms maximum for sync. These s
 
 ## Phase 1 deployment
 
-The Render API runs one Kafka writer. Keep this service at one replica. The cloud process allows 256 concurrent tasks with a 160-stream admission threshold. These are guardrails, not capacity guarantees. Ensure the Render edge supplies the client IP. Outside Render the limiter uses the request peer. Cloud traffic has a 3,000-request IP budget per minute for writes and interactive reads, with additional session (180 events), member (120 cart changes), checkout (20 attempts per scope), and login limits. The default SQL account pool has six connections, alongside one order connection and the separate journal. Adjust SQL_POOL_SIZE against the database connection budget.
+The Render API runs one Kafka writer. Keep this service at one replica. The cloud process allows 256 concurrent tasks with a 160-stream admission threshold. These are guardrails, not capacity guarantees. Ensure the Render edge supplies the client IP. Outside Render the limiter uses the request peer. Cloud traffic has a 3,000-request IP budget per minute for writes and interactive reads, with additional session (180 events), member (120 cart changes), checkout (20 attempts per scope), and login limits. The two account pools share a total budget of six connections, alongside one order connection and the separate journal. Adjust SQL_POOL_SIZE against the database connection budget.
 
 - GET /api/v1/storefront?sid=... loads the current market and private browser session features in one Redis pipeline. Session IDs should be random and contain no personal information.
 - GET /api/v1/market/stream pushes only public prices, stock, demand and snapshot version. Updates are coalesced, with a one-element queue per listener. GET /api/v1/market provides fallback snapshots. The worker expires demand even without new events.
@@ -130,3 +130,15 @@ Run only against a disposable local instance of cloud/start.py on port 10000, wi
 3. python check_accounts.py independently tests account isolation and permissions using its own PostgreSQL instance. Stop cloud/start.py first if using its embedded PostgreSQL port.
 
 On December 26 the local paced run delivered 500 responses with a 36 ms p95. The synchronized 300-request burst had a 2,937 ms p95. These short runs do not establish a production latency SLA or sustained 100-shopper checkout capacity.
+
+## Phase 2 · free deployment
+
+The Render gateway runs NGINX with least-connections balancing, no buffering on live streams, and two loopback FastAPI processes. Each process gets a three-connection SQL pool. NGINX does not opt into retrying non-idempotent requests after they have been sent upstream. The two APIs share a single ordered Kafka consumer, one PostgreSQL journal and the local no-eviction Redis instance. Process supervision can restart either API, NGINX, the journal or the consumer independently. Repeated crash loops or loss of the internal broker or Redis trigger a whole-service restart. This deployment is still a single failure domain.
+
+SESSION_CACHE_URL points at a separate private, same-region Redis-compatible Key Value instance. It stores only disposable recommendations, recent item sequences and category affinities, using hashed session keys and a 30-minute TTL. On a local miss the API and Kafka consumer can recover this state. A cache outage triggers a 15-second local fallback before reconnecting. The managed cache contains no credentials, authorization data, stock, orders, Kafka offsets or pending journal writes. Keep those offsets local to the broker generation. Never point REDIS_URL at a shared evicting cache. PostgreSQL remains authoritative for purchases.
+
+Use python phase2_check.py https://YOUR-API-HOST to check both upstreams, Redis, Kafka, external cache reachability, the journal, anonymous dashboard denial and SSE. The health fields apiWorkers and journalOnline are recent heartbeats. sessionCache reports online, disabled or fallback. An online cache is optional for checkout.
+
+Docker Compose separates the gateway, two API containers, Kafka, Redis, Valkey, Postgres, journal and worker. The topic initializer exits after setup. Only the gateway publishes a loopback HTTP port. Run docker compose config --quiet before docker compose up --build -d. Use a fresh stack or drain pending legacy messages before switching. This multi-container layout has no automatic paid cloud provisioning.
+
+A local failure drill stopped one API, the journal and the worker in succession. All 20 health checks during API recovery succeeded. Removing the disposable cache left shopping events responsive. The local 100-stream paced test completed 500 events at 20 ms p95. The synchronized burst reached 2,634 ms p95. These are short local checks only. The public service still sleeps on the Free plan.

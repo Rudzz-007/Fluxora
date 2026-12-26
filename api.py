@@ -13,6 +13,9 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from engine import url, catalog, redis
+from shared_cache import SessionCache
+
+warm = SessionCache(len(catalog))
 
 db = redis.asyncio.Redis.from_url(url, decode_responses=True)
 import os
@@ -28,9 +31,13 @@ async def lifespan(app):
     await client.start()
     app.state.publisher = client
     task = asyncio.create_task(broadcast())
+    stats = asyncio.create_task(report())
     try:
         yield
     finally:
+        stats.cancel()
+        with suppress(asyncio.CancelledError):
+            await stats
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
@@ -125,6 +132,28 @@ async def process(event, owner=None):
 listeners = set()
 
 
+role = os.environ.get("FLUXORA_ROLE", "api")
+
+
+async def report():
+    while True:
+        try:
+            await db.set("api:alive:" + role, len(listeners), ex=12)
+        except redis.RedisError:
+            pass
+        await asyncio.sleep(3)
+
+
+async def replicas():
+    return [
+        v
+        for v in await db.mget(
+            "api:alive:api-8101", "api:alive:api-8102", "api:alive:api"
+        )
+        if v is not None
+    ]
+
+
 async def broadcast():
     previous = None
     while True:
@@ -165,6 +194,8 @@ async def storefront(sid: str = Query(pattern=r"^[a-zA-Z0-9-]{1,64}$")):
     )
     if not online or not raw:
         raise HTTPException(503, "Store warming up")
+    if not session and warm.client:
+        session = await asyncio.to_thread(warm.get, sid)
     decay = 0.5 ** (max(0, now - float(session.get("time", now))) / 60)
     return JSONResponse(
         dict(
@@ -238,7 +269,10 @@ async def price():
 
 @app.get("/get-recommendations")
 async def recommendations(sid: str = Query(pattern=r"^[a-zA-Z0-9-]{1,64}$")):
-    return json.loads(await db.hget("session:" + sid, "rank") or "[]")
+    rank = await db.hget("session:" + sid, "rank")
+    if not rank and warm.client:
+        rank = (await asyncio.to_thread(warm.get, sid)).get("rank")
+    return json.loads(rank or "[]")
 
 
 @app.get("/")
@@ -332,6 +366,10 @@ async def health():
         )
         if ok and partitions == {0}:
             return dict(
+                apiWorkers=len(await replicas()),
+                servedBy=role,
+                sessionCache=await asyncio.to_thread(warm.status),
+                journalOnline=bool(await db.exists("journal:alive")),
                 postgres=bool(await db.exists("sql:ready")),
                 storage="temporary" if os.getenv("LOCAL_PG") else "external",
                 journaled=int(await db.get("sql:written") or 0),
@@ -362,7 +400,7 @@ async def analytics(user=Depends(accounts.admin)):
     return dict(
         p99Latency=times[math.ceil(len(times) * 0.99) - 1] if times else None,
         activeSkus=len(catalog),
-        liveStreams=len(listeners),
+        liveStreams=sum(map(int, await replicas())),
         activeSessions=await db.zcount("sessions", now - 1800, "+inf"),
         repricingRate=round(await db.zcount("repriced", now - 60, "+inf") / 60, 3),
         kafkaLag=max(0, end - offset - 1),

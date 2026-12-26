@@ -39,6 +39,7 @@ def consume():
             r.set("sql:restored:v2", 1)
         r.set("sql:ready", 1)
         while True:
+            r.set("journal:alive", 1, ex=30)
             for _, batch in r.xread({"ledger": "0-0"}, count=100, block=1000):
                 # Acknowledge only after every pipelined statement commits.
                 with conn.transaction(), conn.pipeline():

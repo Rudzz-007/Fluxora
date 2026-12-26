@@ -19,6 +19,9 @@ def worker():
     db = redis.Redis.from_url(url, decode_responses=True)
     import asyncio, broker, inventory, psycopg, psycopg_pool
 
+    from shared_cache import SessionCache
+
+    cache = SessionCache(len(catalog))
     pool = inventory.worker_pool()
     next_expiry = 0
 
@@ -32,6 +35,8 @@ def worker():
             "competitor_delta", list(range(len(catalog)))
         )
         session, market, metrics, deltas = read.execute()
+        if offset is not None and not session:
+            session = cache.get(sid)
         seq = json.loads(session.get("sequence", "[]"))
         activity = json.loads(session.get("activity", "[]"))
         interest = json.loads(session.get("interest", "{}"))
@@ -206,6 +211,8 @@ def worker():
                 pipe.rpush("reply:" + cursor, json.dumps(state))
                 pipe.expire("reply:" + cursor, 30)
         pipe.execute()
+        if offset is not None and not error and kind != "sync":
+            cache.save(sid, seq, interest, rank, now)
 
     def idle():
         if time.time() >= next_expiry:

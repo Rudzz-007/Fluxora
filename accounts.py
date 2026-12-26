@@ -32,6 +32,7 @@ def initialize():
         raise RuntimeError("DATABASE_URL required for accounts")
     pool.open()
     with pool.connection() as c:
+        c.execute("SELECT pg_advisory_xact_lock(78024561)")
         c.execute("""CREATE TABLE IF NOT EXISTS flux_accounts(
             id uuid PRIMARY KEY, username text UNIQUE NOT NULL, password_hash text NOT NULL,
             is_admin boolean NOT NULL DEFAULT FALSE, bag jsonb NOT NULL DEFAULT '[]',

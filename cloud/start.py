@@ -10,6 +10,28 @@ os.environ["FLUXORA_CLOUD"] = "1"
 import broker, redis
 
 children = []
+services = {}
+
+
+def supervise(role, *cmd):
+    proc = subprocess.Popen(cmd, env=dict(os.environ, FLUXORA_ROLE=role))
+    services[role] = (proc, cmd, time.monotonic(), 0)
+    children.append(proc)
+
+
+def recover():
+    # Restart only a failed consumer, journal, API or proxy. Bound crash loops.
+    for role, (proc, cmd, since, retries) in list(services.items()):
+        if proc.poll() is None:
+            continue
+        if time.monotonic() - since > 60:
+            retries = 0
+        if retries >= 4:
+            raise RuntimeError(role + " repeatedly exited")
+        print("Restarting", role, flush=True)
+        children.remove(proc)
+        supervise(role, *cmd)
+        services[role] = (*services[role][:3], retries + 1)
 
 
 def run(*cmd):
@@ -56,7 +78,11 @@ java = [
 
 def main(tmp):
     conf = tmp + "/server.properties"
-    Path(conf).write_text(Path("cloud/server.properties").read_text().replace("/tmp/fluxora-kraft",tmp+"/kafka"))
+    Path(conf).write_text(
+        Path("cloud/server.properties")
+        .read_text()
+        .replace("/tmp/fluxora-kraft", tmp + "/kafka")
+    )
     run(
         "redis-server",
         "--port",
@@ -126,7 +152,7 @@ def main(tmp):
             f"postgresql://fluxora:{secret}@127.0.0.1:55439/postgres"
         )
     waitport(6381)
-    run(sys.executable, "journal.py")
+    supervise("journal", sys.executable, "journal.py")
     waitport(9092)
     asyncio.run(broker.initialize())
     db = redis.Redis.from_url(os.environ["REDIS_URL"])
@@ -137,24 +163,38 @@ def main(tmp):
         time.sleep(0.5)
     else:
         raise RuntimeError("SQL journal failed to initialize")
-    run(sys.executable, "engine.py")
-    run(
-        sys.executable,
-        "-m",
-        "uvicorn",
-        "api:app",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        os.getenv("PORT", "10000"),
-        "--no-access-log",
-        "--timeout-graceful-shutdown",
-        "3",
-        "--limit-concurrency",
-        "256",
+    supervise("engine", sys.executable, "engine.py")
+    os.environ.setdefault("SQL_POOL_SIZE", "3")
+    for port in ("8101", "8102"):
+        supervise(
+            "api-" + port,
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "api:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            port,
+            "--no-access-log",
+            "--timeout-graceful-shutdown",
+            "3",
+            "--limit-concurrency",
+            "256",
+        )
+    waitport(8101)
+    waitport(8102)
+    public_port = int(os.getenv("PORT", "10000"))
+    nginx = Path(tmp) / "nginx.conf"
+    nginx.write_text(
+        Path("cloud/nginx.conf")
+        .read_text()
+        .replace("listen 10000;", f"listen {public_port};")
     )
+    supervise("gateway", "nginx", "-e", "stderr", "-c", str(nginx))
     while True:
         time.sleep(1)
+        recover()
         check()
 
 

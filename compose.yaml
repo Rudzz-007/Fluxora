@@ -8,6 +8,7 @@ x-bus: &bus
   KAFKA_TOPIC: fluxora.events.v1
   KAFKA_GROUP: fluxora-engine-v1
   REDIS_URL: redis://redis:6379
+  SESSION_CACHE_URL: redis://sessions:6379
 services:
   kafka:
     image: apache/kafka:3.9.1
@@ -46,6 +47,10 @@ services:
       interval: 3s
       timeout: 2s
       retries: 20
+  sessions:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server","--save","","--appendonly","no","--maxmemory","32mb","--maxmemory-policy","allkeys-lru"]
+    restart: unless-stopped
   postgres:
     image: postgres:16-alpine
     environment:
@@ -74,6 +79,7 @@ services:
     depends_on:
       topic-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
+      journal: {condition: service_healthy}
     healthcheck:
       test: ["CMD","python","-c","import os,redis,sys;sys.exit(0 if redis.Redis.from_url(os.environ['REDIS_URL']).exists('kafka:heartbeat') else 1)"]
       interval: 5s
@@ -89,12 +95,20 @@ services:
       topic-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
       postgres: {condition: service_healthy}
-  api:
+    healthcheck:
+      test: ["CMD","python","-c","import os,redis;assert redis.Redis.from_url(os.environ['REDIS_URL']).exists('journal:alive')"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+  api: &api
     <<: *runtime
-    ports: ["127.0.0.1:8000:8000"]
+    command: ["uvicorn","api:app","--host","0.0.0.0","--port","8000","--forwarded-allow-ips","*","--limit-concurrency","256","--no-access-log"]
     environment:
       <<: *bus
       DATABASE_URL: *dsn
+      FLUXORA_ROLE: api-8101
+      FLUXORA_CLOUD: "1"
+      SQL_POOL_SIZE: "3"
     depends_on:
       worker: {condition: service_healthy}
       journal: {condition: service_started}
@@ -104,6 +118,28 @@ services:
       interval: 10s
       timeout: 6s
       retries: 10
+  api2:
+    <<: *api
+    environment:
+      <<: *bus
+      DATABASE_URL: *dsn
+      FLUXORA_ROLE: api-8102
+      FLUXORA_CLOUD: "1"
+      SQL_POOL_SIZE: "3"
+  gateway:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:8000:10000"]
+    volumes: ["./cloud/nginx.conf:/etc/fluxora.conf:ro"]
+    command: ["sh","-ec","sed 's/127.0.0.1:8101/api:8000/;s/127.0.0.1:8102/api2:8000/' /etc/fluxora.conf >/tmp/fluxora.conf && exec nginx -e stderr -c /tmp/fluxora.conf"]
+    depends_on:
+      api: {condition: service_healthy}
+      api2: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD","wget","-qO-","http://127.0.0.1:10000/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 volumes:
   data:
   pgdata:
