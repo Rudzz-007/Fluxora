@@ -44,11 +44,11 @@ This demo omits shipping and payment processing. Keep the broker private. It use
 
 The Render storefront and FastAPI root use the shared API. A standalone copy served on a different host without server mode runs a separate local simulation. Account features require the API.
 
-React sends events to POST /event. FastAPI validates inputs, publishes to Apache Kafka and waits for the matching result. The worker updates features, applies a 60-second rolling demand window and a 60-second interest half-life, then atomically commits state, cursor, reply and optional SQL outbox. The journal projects outbox entries into PostgreSQL and removes them after commit. Price movement is capped at 10% before currency rounding. Sync runs every five seconds while visible. Kafka retains events for seven days by default. The Redis ledger stream buffers SQL writes independently of Kafka.
+React sends events to POST /event. FastAPI validates inputs, publishes to Apache Kafka and waits for the matching result. The worker updates features, applies a 60-second rolling demand window and a 60-second interest half-life, then atomically commits state, cursor, reply and optional SQL outbox. The journal projects outbox entries into PostgreSQL and removes them after commit. Price movement is capped at 10% before currency rounding. Visible tabs subscribe to a shared server-sent event stream. An HTTP snapshot fallback refreshes every 10–13 seconds during stream outages. Kafka retains events for seven days by default. The Redis ledger stream buffers SQL writes independently of Kafka.
 
 ### Ordering and recovery
 
-The idempotent producer keys each message by session in fluxora.events.v1. One partition orders overlapping purchases across sessions. The fluxora-engine-v1 consumer group commits Kafka offsets after the Redis transaction. That transaction stores the last applied offset with the inventory and SQL outbox. Replaying an already applied offset skips its side effects. Separate HTTP submissions are separate events, so check order state before retrying a timed-out checkout. Keep Kafka and Redis volumes together. Recreating only one loses their shared checkpoint. The topic expects validated Fluxora messages only.
+The idempotent producer keys each message by session in fluxora.events.v1. One partition orders overlapping purchases across sessions. The fluxora-engine-v1 consumer group commits Kafka offsets after the Redis transaction. That transaction stores the last applied offset with the inventory and SQL outbox. Replaying an already applied offset skips its side effects. Purchases require a stable order_key. Repeat the original request with the same key after an ambiguous response. Keep Kafka and Redis volumes together. Recreating only one loses their shared checkpoint. The topic expects validated Fluxora messages only.
 
 ## Additional routes
 
@@ -76,11 +76,11 @@ Docker Compose v2.36.2 validated the configuration. The container build and star
 
 Use cloud/Dockerfile and repository root context, with /api/v1/health as the readiness path. Only the FastAPI port is public. The single-instance Docker demo binds Apache Kafka (KRaft), Redis and any embedded PostgreSQL database to loopback. The API serves the storefront at /. The server uses portable.py to run the trained weights without loading training libraries. The local Compose layout stays available for independent services.
 
-For durable SQL records set DATABASE_URL to a dedicated PostgreSQL database via the host's secret settings. Without it, the demo uses temporary PostgreSQL. Kafka, Redis and active sessions reset on restart. With external SQL, journaled orders and aggregate experiment counts restore stock and metrics. Unflushed events can be lost on interruption. Do not scale this demo horizontally. It is for simulated orders only.
+For durable SQL records set DATABASE_URL to a dedicated PostgreSQL database via the host's secret settings. Without it, the demo uses temporary PostgreSQL. Kafka, Redis and active sessions reset on restart. With external SQL, inventory, demo orders and purchase counters persist in PostgreSQL. Unflushed browsing events and short-lived features can be lost on interruption. Do not scale this demo horizontally. It is for simulated orders only.
 
 ## Shopper accounts and admin access
 
-Use the profile icon to register with a username and a password of 12–128 characters. Sessions use revocable seven-day bearer tokens in sessionStorage. Closing the tab may require signing in again. The API stores Argon2id hashes and session token digests. Use HTTPS. There is no password recovery or verified email. A signed-in user can explicitly import guest items. Cart and wishlist mutations use PostgreSQL row locks and refresh on focus and every eight seconds. Demo checkout and bag removal are separate operations. Activity history and preferences are browser-local.
+Use the profile icon to register with a username and a password of 12–128 characters. Sessions use revocable seven-day bearer tokens in sessionStorage. Closing the tab may require signing in again. The API stores Argon2id hashes and session token digests. Use HTTPS. There is no password recovery or verified email. A signed-in user can explicitly import guest items. Cart and wishlist mutations use PostgreSQL row locks and refresh on focus, on opening either panel and every 20–25 seconds while visible. Signed-in checkout clears the matching cart in the order transaction. Activity history and preferences are browser-local.
 
 To grant access, register first, open the profile icon and copy the Account ID. Only the database owner or an authorized operator should execute the following in the Fluxora database, substituting the UUID from that profile.
 
@@ -111,3 +111,22 @@ On 23 December 2026 all 120 requests returned HTTP 200 and passed payload checks
 | Account | 40 | 249 ms | 315 ms | 2,649 ms |
 
 An earlier 36-request run also passed, with a 9,711 ms maximum for sync. These small warm-service tests exclude startup time and do not establish production capacity, checkout throughput or a sub-200 ms p99.
+
+## Phase 1 deployment
+
+The Render API runs one Kafka writer. Keep this service at one replica. The cloud process allows 256 concurrent tasks with a 160-stream admission threshold. These are guardrails, not capacity guarantees. Ensure the Render edge supplies the client IP. Outside Render the limiter uses the request peer. Cloud traffic has a 3,000-request IP budget per minute for writes and interactive reads, with additional session (180 events), member (120 cart changes), checkout (20 attempts per scope), and login limits. The default SQL account pool has six connections, alongside one order connection and the separate journal. Adjust SQL_POOL_SIZE against the database connection budget.
+
+- GET /api/v1/storefront?sid=... loads the current market and private browser session features in one Redis pipeline. Session IDs should be random and contain no personal information.
+- GET /api/v1/market/stream pushes only public prices, stock, demand and snapshot version. Updates are coalesced, with a one-element queue per listener. GET /api/v1/market provides fallback snapshots. The worker expires demand even without new events.
+- POST /event purchases require a unique order_key, exact items and quoted total. Signed-in callers send the bearer token and current bag revision. PostgreSQL locks SKUs in order, validates quantities and pricing, records the order and purchase metric, and clears the matching account bag in the same transaction. Duplicate submissions scoped to the shopper or guest session return replayed=true. This is a demo checkout with no financial transaction.
+- Startup seeds missing stock rows from earlier orders. Never reset the stock table on deploy. The Kafka worker publishes Redis changes after SQL commit. Browse analytics are batched in a separate PostgreSQL pipeline.
+
+### Reproducible tests
+
+Run only against a disposable local instance of cloud/start.py on port 10000, with fresh PostgreSQL, Kafka and Redis. Install httpx and aiohttp for the test client. Never point the inventory test at a shared store.
+
+1. python test_phase1.py opens 100 SSE connections, runs a synchronized burst, verifies replay, stale revisions, independent throttling and a 20-way race for remaining units. It consumes test inventory.
+2. python paced_load.py holds 100 streams open and sends five staggered views per shopper at five-second intervals.
+3. python check_accounts.py independently tests account isolation and permissions using its own PostgreSQL instance. Stop cloud/start.py first if using its embedded PostgreSQL port.
+
+On December 26 the local paced run delivered 500 responses with a 36 ms p95. The synchronized 300-request burst had a 2,937 ms p95. These short runs do not establish a production latency SLA or sustained 100-shopper checkout capacity.

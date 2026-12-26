@@ -1,4 +1,4 @@
-import {authorization,leave} from "./account"
+import { authorization, leave } from "./account";
 import React, { useState } from "react";
 import {
   Activity,
@@ -81,15 +81,20 @@ export default function Metrics({
   React.useEffect(() => {
     if (!server) return;
     const read = () =>
-      fetch(origin + "/api/v1/analytics/overview",{headers:authorization})
-        .then(r=>{if(r.status===401)leave();if(r.status===403)location.reload();if(!r.ok)throw Error();return r.json()})
+      fetch(origin + "/api/v1/analytics/overview", { headers: authorization })
+        .then((r) => {
+          if (r.status === 401) leave();
+          if (r.status === 403) location.reload();
+          if (!r.ok) throw Error();
+          return r.json();
+        })
         .then(measure)
         .catch(() => measure(null));
     read();
     const timer = setInterval(read, 5000);
     return () => clearInterval(timer);
   }, []);
-  const m = server ? system?.experiments||{} : s.metrics,
+  const m = server ? system?.experiments || {} : s.metrics,
     sum = (key) => Number(m["A" + key] || 0) + Number(m["B" + key] || 0);
   const p99 = [...trace].sort((a, b) => b.ms - a.ms)[
     Math.floor(trace.length * 0.01)
@@ -173,7 +178,8 @@ export default function Metrics({
             {system.appliedOffset}
           </small>
           <small>
-            {system.activeSessions} active sessions · {system.repricingRate}{" "}
+            {system.activeSessions} active sessions ·{" "}
+            {system.liveStreams ?? "—"} live streams · {system.repricingRate}{" "}
             changes/s · {system.kafkaLag} pending Kafka events ·{" "}
             {system.p99Latency ?? "—"} ms worker p99
           </small>
@@ -379,7 +385,9 @@ export default function Metrics({
           <h3>Recent activity</h3>
           <small>
             {server
-              ? "Kafka backlog · " + (s.backlog ?? "—") + " entries"
+              ? "Kafka backlog · " +
+                (system?.kafkaLag ?? s.backlog ?? "—") +
+                " entries"
               : "Local session · inference time measured on this device"}
           </small>
           {news.length ? (

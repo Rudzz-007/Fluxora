@@ -41,9 +41,10 @@ import {
   Package,
   ChevronDown,
 } from "lucide-react";
-import {Account,useAccount,token} from "./account"
+import { Account, useAccount, token, authorization, leave } from "./account";
 function saved(key, base) {
-  if(token&&!["bag","likes"].includes(key)) key=sessionStorage.getItem("flux.uid")+"."+key
+  if (token && !["bag", "likes"].includes(key))
+    key = sessionStorage.getItem("flux.uid") + "." + key;
   const [v, change] = state(
     () => JSON.parse(localStorage.getItem("flux." + key) || "null") ?? base,
   );
@@ -56,7 +57,9 @@ import simulate from "./local";
 const money = (n) => "₹" + n.toLocaleString("en-IN"),
   cats = [...new Set(P.map((p) => p[1]))],
   ids = [1, 2, 3, 4, ...P.map((_, i) => i).filter((i) => i < 1 || i > 4)],
-  sid = token ? (sessionStorage.fluxsid ||= crypto.randomUUID()) : localStorage.fluxsid || (localStorage.fluxsid = crypto.randomUUID()),
+  sid = token
+    ? (sessionStorage.fluxsid ||= crypto.randomUUID())
+    : localStorage.fluxsid || (localStorage.fluxsid = crypto.randomUUID()),
   origin =
     location.hostname === "fluxora-709g.onrender.com"
       ? "https://fluxora-api-g2ej.onrender.com"
@@ -88,7 +91,8 @@ function reset(e) {
 }
 function App() {
   const [online, connect] = state(!server),
-    syncing = useRef(false);
+    syncing = useRef(false),
+    placing = useRef(false);
   const [s, set] = state(() =>
       server
         ? {
@@ -106,7 +110,7 @@ function App() {
     [query, search] = state(""),
     [cat, filter] = state("All"),
     [panel, open] = state(""),
-    [guestBag, cart] = saved("bag", []),
+    [guestBag, updateBag] = saved("bag", []),
     [guestLikes, like] = saved("likes", []),
     [choice, choose] = saved("choice", []),
     [arm, group] = saved("arm", sid[0] < "8" ? "A" : "B"),
@@ -125,9 +129,32 @@ function App() {
     [page, route] = state(location.hash.slice(1) || "store"),
     [step, next] = state(1),
     [available, toggle] = state(false);
-  const account=useAccount(origin,server,cart,like)
-  const bag=token?(account.user?.bag||[]):guestBag, likes=token?(account.user?.likes||[]):guestLikes
-  const blocked=!!token&&(!account.user||account.pending||busy)
+  // All guest tabs use one reference for a given bag, including during retries.
+  const guestKey = "flux.guestOrder";
+  const guestRef = useRef(localStorage.getItem(guestKey));
+  if (!guestRef.current) {
+    guestRef.current = crypto.randomUUID();
+    localStorage.setItem(guestKey, guestRef.current);
+  }
+  function cart(next) {
+    guestRef.current = crypto.randomUUID();
+    localStorage.setItem(guestKey, guestRef.current);
+    localStorage.setItem("flux.bag", JSON.stringify(next));
+    updateBag(next);
+  }
+  useEffect(() => {
+    function onStorage(e) {
+      if (e.key === guestKey) guestRef.current = e.newValue;
+      if (e.key === "flux.bag" && JSON.stringify(guestBag) !== e.newValue)
+        updateBag(JSON.parse(e.newValue || "[]"));
+    }
+    addEventListener("storage", onStorage);
+    return () => removeEventListener("storage", onStorage);
+  }, [guestBag]);
+  const account = useAccount(origin, server, cart, like);
+  const bag = token ? account.user?.bag || [] : guestBag,
+    likes = token ? account.user?.likes || [] : guestLikes;
+  const blocked = !!token && (!account.user || account.pending || busy);
   useEffect(() => {
     const navigate = () => {
       route(location.hash.slice(1) || "store");
@@ -139,6 +166,9 @@ function App() {
     return () => removeEventListener("hashchange", navigate);
   }, []);
   function send(kind, items = [], total = 0) {
+    const purchase = kind === "purchase";
+    const guestOrder = guestRef.current;
+    const pendingKey = "flux.order." + (account.user?.id || sid);
     const data = {
       sid,
       kind,
@@ -155,18 +185,92 @@ function App() {
         let result;
         const start = performance.now();
         if (server) {
-          let r = await fetch(origin + "/event", {
-            signal: AbortSignal.timeout(90000),
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(data),
-          });
+          if (purchase) {
+            const prev = JSON.parse(localStorage.getItem(pendingKey) || "null");
+            const revision = account.user?.revision;
+            if (!token && guestOrder !== localStorage.getItem(guestKey)) {
+              warn(
+                "Your bag changed in another tab. Review it before ordering.",
+              );
+              return false;
+            }
+            const same =
+              prev &&
+              (token || prev.order_key === guestOrder) &&
+              prev.revision === revision &&
+              JSON.stringify(prev.items) === JSON.stringify(items);
+            data.order_key = same
+              ? prev.order_key
+              : token
+                ? crypto.randomUUID()
+                : guestOrder;
+            data.revision = revision;
+            if (same) data.total = prev.total;
+            localStorage.setItem(pendingKey, JSON.stringify(data));
+          }
+          const execute = () =>
+            kind === "sync"
+              ? fetch(
+                  origin + "/api/v1/storefront?sid=" + encodeURIComponent(sid),
+                  { cache: "no-store", signal: AbortSignal.timeout(90000) },
+                )
+              : fetch(origin + "/event", {
+                  signal: AbortSignal.timeout(90000),
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    ...(purchase ? authorization : {}),
+                  },
+                  body: JSON.stringify(data),
+                });
+          let r;
+          try {
+            r = await execute();
+          } catch (e) {
+            if (!purchase) throw e;
+          }
+          if (purchase && (!r || [502, 503, 504].includes(r.status))) {
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            r = await execute();
+          }
+          if (r.status === 401 && token) {
+            leave();
+            return false;
+          }
+          if (r.status === 429) {
+            warn(
+              "Too many requests. Try again in " +
+                (r.headers.get("Retry-After") || 60) +
+                " seconds.",
+            );
+            return false;
+          }
           if (!r.ok) throw Error();
           result = await r.json();
           connect(true);
-          warn("");
+          if (purchase) {
+            localStorage.removeItem(pendingKey);
+            if (
+              !token &&
+              !result.error &&
+              localStorage.getItem(guestKey) === guestOrder
+            )
+              cart([]);
+            await account.reconcile(!result.error);
+          }
+          if (kind !== "sync") warn("");
         } else result = simulate(data);
-        set(result);
+        set((old) =>
+          old.version > result.version
+            ? {
+                ...result,
+                prices: old.prices,
+                stock: old.stock,
+                demand: old.demand,
+                version: old.version,
+              }
+            : result,
+        );
         const at = Date.now();
         record((old) =>
           [
@@ -199,13 +303,13 @@ function App() {
           );
           warn("");
         }
-        return true;
+        return purchase ? { paid: data.total } : true;
       })
       .catch(() => {
-        connect(false);
+        if (!purchase) connect(false);
         warn(
           kind === "purchase"
-            ? "Order unconfirmed. Check before retrying."
+            ? "Order unconfirmed. Retry with the same bag to check the order safely."
             : "Connecting to the live store…",
         );
         return false;
@@ -222,12 +326,84 @@ function App() {
         syncing.current = false;
       }
     }
-    sync();
-    let timer = setInterval(() => {
-      if (!document.hidden) sync();
-    }, 5000);
-    return () => clearInterval(timer);
+    if (!server) {
+      sync();
+      const timer = setInterval(() => {
+        if (!document.hidden) sync();
+      }, 5000);
+      return () => clearInterval(timer);
+    }
+    let stream,
+      fallback,
+      stopped = false,
+      connected = false;
+    function update(m) {
+      if (stopped) return;
+      if (m.offline) {
+        connect(false);
+        return;
+      }
+      connect(true);
+      warn((old) => (old === "Connecting to the live store…" ? "" : old));
+      set((old) => (old.version >= m.version ? old : { ...old, ...m }));
+    }
+    function begin() {
+      if (document.hidden || stopped) return;
+      sync();
+      if (stream || !window.EventSource) return;
+      stream = new EventSource(origin + "/api/v1/market/stream");
+      stream.onmessage = (e) => {
+        connected = true;
+        update(JSON.parse(e.data));
+      };
+      stream.onerror = () => {
+        connected = false;
+        if (stream?.readyState === 2) {
+          stream.close();
+          stream = null;
+        }
+      };
+    }
+    function visibility() {
+      if (document.hidden) {
+        stream?.close();
+        stream = null;
+        connected = false;
+      } else begin();
+    }
+    begin();
+    let fetching = false;
+    fallback = setInterval(
+      async () => {
+        if (document.hidden || fetching || connected) return;
+        if (!stream && window.EventSource) begin();
+        fetching = true;
+        try {
+          const r = await fetch(origin + "/api/v1/market", {
+            cache: "no-store",
+            signal: AbortSignal.timeout(15000),
+          });
+          if (!r.ok) throw Error();
+          update(await r.json());
+        } catch {
+          connect(false);
+        } finally {
+          fetching = false;
+        }
+      },
+      10000 + Math.random() * 3000,
+    );
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      stopped = true;
+      clearInterval(fallback);
+      stream?.close();
+      document.removeEventListener("visibilitychange", visibility);
+    };
   }, []);
+  useEffect(() => {
+    if (token && ["Wishlist", "Your bag"].includes(panel)) account.reconcile();
+  }, [panel]);
   useEffect(() => {
     if (panel !== "") {
       dialog.current.showModal();
@@ -257,17 +433,25 @@ function App() {
   }
   function add(i) {
     if (bag.filter((j) => i === j).length < s.stock[i]) {
-      if(token){if(blocked)return; account.change("add",[i]).then(ok=>ok&&send("cart",[i]));return}
+      if (token) {
+        if (blocked) return;
+        account.change("add", [i]).then((ok) => ok && send("cart", [i]));
+        return;
+      }
       cart([...bag, i]);
       send("cart", [i]);
     }
   }
   function remove(i) {
-    if(token)return !blocked&&account.change("remove",[i]);
+    if (token) return !blocked && account.change("remove", [i]);
     cart(bag.filter((_, j) => j !== bag.indexOf(i)));
   }
   function fav(i) {
-    if(token)return !blocked&&account.change(likes.includes(i)?"unsave":"save",[],[i]);
+    if (token)
+      return (
+        !blocked &&
+        account.change(likes.includes(i) ? "unsave" : "save", [], [i])
+      );
     like(likes.includes(i) ? likes.filter((j) => i !== j) : [...likes, i]);
   }
   const picked = Object.keys(s.interest).length > 0;
@@ -387,10 +571,12 @@ function App() {
           </button>
           <button
             className="action"
-            aria-label="My account and activity" title={account.user?.username || "Sign in or register"}
+            aria-label="My account and activity"
+            title={account.user?.username || "Sign in or register"}
             onClick={() => open("My activity")}
           >
-            <UserRound />{account.user&&<b>{account.user.username[0].toUpperCase()}</b>}
+            <UserRound />
+            {account.user && <b>{account.user.username[0].toUpperCase()}</b>}
           </button>
         </nav>
       </header>
@@ -404,12 +590,23 @@ function App() {
         {error && panel === "" && <p role="alert">{error}</p>}
 
         {page === "insights" ? (
-          server&&!account.user?.admin ? <section className="member"><h2>Administrator access required</h2>
-          <p>{account.user?"Your account does not have access to analytics.":"Sign in with an administrator account to see live insights."}</p>
-          <button className="dark" onClick={()=>open("My activity")}>{account.user?"My account":"Sign in"}</button></section> :
-        <Metrics
-            {...{ s, news, arm, group, trace, send, view, server, origin }}
-          />
+          server && !account.user?.admin ? (
+            <section className="member">
+              <h2>Administrator access required</h2>
+              <p>
+                {account.user
+                  ? "Your account does not have access to analytics."
+                  : "Sign in with an administrator account to see live insights."}
+              </p>
+              <button className="dark" onClick={() => open("My activity")}>
+                {account.user ? "My account" : "Sign in"}
+              </button>
+            </section>
+          ) : (
+            <Metrics
+              {...{ s, news, arm, group, trace, send, view, server, origin }}
+            />
+          )
         ) : (
           <>
             {!query && page === "store" && (
@@ -617,7 +814,8 @@ function App() {
                       <button
                         className="round border"
                         disabled={
-                          blocked || bag.filter((x) => x === i).length >= s.stock[i]
+                          blocked ||
+                          bag.filter((x) => x === i).length >= s.stock[i]
                         }
                         onClick={() => add(i)}
                         aria-label={"Add " + P[i][0]}
@@ -686,7 +884,9 @@ function App() {
         <footer>
           <b>Fluxora</b>
           <button onClick={() => browse()}>Shop all</button>
-          <button onClick={() => open("My activity")}>{token?"My account":"Sign in / Register"}</button>
+          <button onClick={() => open("My activity")}>
+            {token ? "My account" : "Sign in / Register"}
+          </button>
           <button onClick={() => (location.hash = "insights")}>
             Live insights
           </button>
@@ -758,7 +958,8 @@ function App() {
                 className="dark"
                 disabled={
                   !s.stock[panel] ||
-                  blocked || bag.filter((i) => i === panel).length >= s.stock[panel]
+                  blocked ||
+                  bag.filter((i) => i === panel).length >= s.stock[panel]
                 }
                 onClick={() => add(panel)}
               >
@@ -818,21 +1019,43 @@ function App() {
                   </p>
                   <button
                     className="dark"
-                    disabled={busy || !online || blocked}
+                    disabled={
+                      busy ||
+                      !online ||
+                      blocked ||
+                      bag.some(
+                        (i) => bag.filter((x) => x === i).length > s.stock[i],
+                      )
+                    }
                     onClick={async () => {
+                      if (placing.current) return;
+                      placing.current = true;
                       lock(true);
-                      if (await send("purchase", bag, total)) {
+                      const receipt = await send("purchase", bag, total);
+                      if (receipt) {
                         saveOrders([
-                          { date: new Date().toLocaleString(), total, bag },
+                          {
+                            date: new Date().toLocaleString(),
+                            total: receipt.paid,
+                            bag,
+                          },
                           ...orders,
                         ]);
-                        if(token) await account.change("checkout",bag); else cart([]);
+                        if (!server) cart([]);
                         open("Order confirmed");
                       }
+                      placing.current = false;
                       lock(false);
                     }}
                   >
-                    Place demo order
+                    {busy
+                      ? "Confirming order…"
+                      : bag.some(
+                            (i) =>
+                              bag.filter((x) => x === i).length > s.stock[i],
+                          )
+                        ? "Reduce unavailable quantities"
+                        : "Place demo order"}
                   </button>
                   <small>No payment will be taken.</small>
                 </>
@@ -920,7 +1143,7 @@ function App() {
           )}
           {panel === "My activity" && (
             <>
-              {server&&<Account {...{account,guestBag,guestLikes}}/>}
+              {server && <Account {...{ account, guestBag, guestLikes }} />}
               <button
                 className="outlined"
                 onClick={() => {

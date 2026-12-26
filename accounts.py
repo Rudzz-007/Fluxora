@@ -1,6 +1,6 @@
 """Revocable sessions and serialized per-shopper changes in PostgreSQL."""
 
-import hashlib, os, secrets, threading, uuid
+import hashlib, os, secrets, threading, uuid, time
 from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -16,7 +16,7 @@ pool = ConnectionPool(
     os.getenv("DATABASE_URL", ""),
     open=False,
     min_size=0,
-    max_size=4,
+    max_size=int(os.getenv("SQL_POOL_SIZE", "6")),
     timeout=10,
     check=ConnectionPool.check_connection,
 )
@@ -40,6 +40,9 @@ def initialize():
             digest text PRIMARY KEY, owner uuid REFERENCES flux_accounts ON DELETE CASCADE,
             expires timestamptz NOT NULL DEFAULT now()+interval '7 days')""")
         c.execute("CREATE INDEX IF NOT EXISTS flux_expiry ON flux_sessions(expires)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS flux_session_owner ON flux_sessions(owner)"
+        )
 
 
 class Credentials(BaseModel):
@@ -53,8 +56,8 @@ def digest(token):
 
 
 def throttle(key, n):
-    key = "account-rate:" + key
-    if limits.pipeline().incr(key).expire(key, 60, nx=True).execute()[0] > n:
+    key = "account-rate:" + str(int(time.time() // 60)) + ":" + key
+    if limits.pipeline().incr(key).expire(key, 120).execute()[0] > n:
         raise HTTPException(429, "Too many attempts. Try again in a minute.")
 
 
@@ -71,7 +74,7 @@ fields = "id,username,is_admin,bag,likes,revision"
 def start(body, request, register):
     name = body.username.lower()
     throttle("user:" + name, 10)
-    throttle("host:" + request.client.host, 30)
+    throttle("host:" + getattr(request.state, "client_ip", request.client.host), 150)
     password = body.password.get_secret_value()
     with slots, pool.connection() as c:
         if register:
@@ -170,6 +173,7 @@ class Mutation(BaseModel):
 def change(body: Mutation, key=Depends(session)):
     with pool.connection() as c:
         user = lookup(c, key, True)
+        throttle("member:" + user["id"], 120)
         bag, likes = user["bag"], user["likes"]
         if body.action in ("add", "merge"):
             bag.extend(body.bag)
@@ -195,9 +199,10 @@ def change(body: Mutation, key=Depends(session)):
 @router.post("/close")
 def close(body: Credentials, request: Request, key=Depends(session)):
     """Allow shoppers to remove their own account after re-authentication."""
-    throttle("close:" + request.client.host, 10)
+    throttle("close:" + getattr(request.state, "client_ip", request.client.host), 10)
     with slots, pool.connection() as c:
         user = lookup(c, key, True)
+        throttle("member:" + user["id"], 120)
         if user["admin"] or user["username"] != body.username.lower():
             raise HTTPException(403, "Cannot close this account.")
         password = c.execute(

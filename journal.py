@@ -25,11 +25,10 @@ def consume():
                 "INSERT INTO products VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 (i, *p[:3]),
             )
-        if os.getenv("FLUXORA_CLOUD") and not r.exists("sql:restored"):
-            stock = [20] * len(catalog)
-            for (items,) in conn.execute("SELECT items FROM demo_orders"):
-                for sku in items:
-                    stock[sku] = max(0, stock[sku] - 1)
+        import inventory
+
+        stock = inventory.initialize(conn)
+        if not r.exists("sql:restored:v2") or not r.hexists("market", "stock"):
             r.hset("market", "stock", json.dumps(stock))
             for arm, kind, n, total in conn.execute(
                 "SELECT variant,kind,count(*),sum(revenue) FROM experiment_results GROUP BY variant,kind"
@@ -37,14 +36,15 @@ def consume():
                 r.hset("metrics", arm + kind, n)
                 if kind == "purchase":
                     r.hset("metrics", arm + "revenue", total)
-            r.set("sql:restored", 1)
+            r.set("sql:restored:v2", 1)
         r.set("sql:ready", 1)
         while True:
             for _, batch in r.xread({"ledger": "0-0"}, count=100, block=1000):
-                for mid, entry in batch:
-                    e = json.loads(entry["data"])
-                    log_id = e.get("event_id", mid)
-                    with conn.transaction():
+                # Acknowledge only after every pipelined statement commits.
+                with conn.transaction(), conn.pipeline():
+                    for mid, entry in batch:
+                        e = json.loads(entry["data"])
+                        log_id = e.get("event_id", mid)
                         for i, old, new, reason in e["changes"]:
                             conn.execute(
                                 "INSERT INTO pricing_history(event_id,sku,old_price,new_price,reason) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
@@ -75,8 +75,9 @@ def consume():
                                     "INSERT INTO demo_orders(event_id,session_id,items,total) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                                     (log_id, e["sid"], json.dumps(e["items"]), revenue),
                                 )
-                    r.xdel("ledger", mid)
-                    r.incr("sql:written")
+                r.pipeline().xdel("ledger", *[mid for mid, _ in batch]).incrby(
+                    "sql:written", len(batch)
+                ).execute()
 
 
 if __name__ == "__main__":

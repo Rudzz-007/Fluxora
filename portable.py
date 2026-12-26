@@ -23,18 +23,30 @@ def sigmoid(x):
     return 1 / (1 + math.exp(-x))
 
 
+@lru_cache(maxsize=32)
+def item_input(i):
+    return linear("ih", weights["embed.weight"][i])
+
+
+@lru_cache(maxsize=1024)
+def hidden(seq):
+    if not seq:
+        return (0.0,) * 32
+    h = list(hidden(seq[:-1]))
+    x = item_input(seq[-1])
+    p = linear("hh", h)
+    for j, old in enumerate(h):
+        r = sigmoid(x[j] + p[j])
+        z = sigmoid(x[j + 32] + p[j + 32])
+        h[j] = z * old + (1 - z) * math.tanh(x[j + 64] + r * p[j + 64])
+    return tuple(h)
+
+
 @lru_cache(maxsize=512)
 def scores(seq):
     if not seq:
         return [0] * len(weights["embed.weight"])
-    h = [0] * 32
-    for i in seq:
-        x = linear("ih", weights["embed.weight"][i])
-        p = linear("hh", h)
-        for j, old in enumerate(h):
-            r = sigmoid(x[j] + p[j])
-            z = sigmoid(x[j + 32] + p[j + 32])
-            h[j] = z * old + (1 - z) * math.tanh(x[j + 64] + r * p[j + 64])
+    h = hidden(seq)
     out = [math.exp(v) for v in linear("head", h)]
     total = sum(out)
     return [v / total for v in out]

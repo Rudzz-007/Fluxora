@@ -7,7 +7,7 @@ COPY cloud/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 COPY --from=kafka /opt/kafka/libs/ /opt/kafka/libs/
 COPY cloud/ cloud/
-COPY accounts.py retail.json api.py engine.py assignment.py broker.py portable.py fairness.py journal.py catalog.json weights.json ./
+COPY inventory.py accounts.py retail.json api.py engine.py assignment.py broker.py portable.py fairness.py journal.py catalog.json weights.json ./
 COPY dist/ dist/
 USER fluxora
 EXPOSE 10000

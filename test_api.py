@@ -1,13 +1,22 @@
 from fastapi.testclient import TestClient
 from api import app
-import numpy as np, time
+import numpy as np, time, uuid
 
 with TestClient(app) as c:
     elapsed = []
 
     def send(kind, items, total=0):
         start = time.perf_counter()
-        r = c.post("/event", json=dict(sid="test", kind=kind, items=items, total=total))
+        r = c.post(
+            "/event",
+            json=dict(
+                sid="test",
+                kind=kind,
+                items=items,
+                total=total,
+                order_key=uuid.uuid4().hex,
+            ),
+        )
         r.raise_for_status()
         elapsed.append(1000 * (time.perf_counter() - start))
         return r.json()

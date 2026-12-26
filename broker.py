@@ -39,9 +39,14 @@ def producer():
     )
 
 
-async def publish(client, event):
+async def publish(client, event, owner=None, respond=True):
     uid = uuid.uuid4().hex
-    value = json.dumps({"id": uid, "event": event.model_dump()}).encode()
+    value = json.dumps(
+        {
+            "id": uid,
+            "event": dict(event.model_dump(), account_id=owner, respond=respond),
+        }
+    ).encode()
     if len(value) > 256000:
         raise ValueError("Oversized event")
     await asyncio.wait_for(
@@ -51,7 +56,7 @@ async def publish(client, event):
     return uid
 
 
-async def consume(db, process):
+async def consume(db, process, idle):
     consumer = AIOKafkaConsumer(
         topic,
         bootstrap_servers=servers,
@@ -67,8 +72,9 @@ async def consume(db, process):
             for tp, records in batches.items():
                 if tp != partition:
                     raise RuntimeError("Unexpected partition")
+                applied = int(db.get(checkpoint) or -1)
                 for rec in records:
-                    if rec.offset <= int(db.get(checkpoint) or -1):
+                    if rec.offset <= applied:
                         continue
                     payload = json.loads(rec.value)
                     # A single writer updates stock, prices, the SQL outbox and the
@@ -83,6 +89,7 @@ async def consume(db, process):
                 if records:
                     await consumer.commit({tp: records[-1].offset + 1})
             if partition in consumer.assignment():
+                idle()
                 db.set("kafka:heartbeat", int(time.time()), ex=15)
     finally:
         await consumer.stop()

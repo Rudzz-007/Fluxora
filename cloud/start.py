@@ -148,8 +148,10 @@ def main(tmp):
         "--port",
         os.getenv("PORT", "10000"),
         "--no-access-log",
+        "--timeout-graceful-shutdown",
+        "3",
         "--limit-concurrency",
-        "60",
+        "256",
     )
     while True:
         time.sleep(1)

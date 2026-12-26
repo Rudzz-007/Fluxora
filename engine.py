@@ -17,17 +17,21 @@ def worker():
         for a in catalog
     ]
     db = redis.Redis.from_url(url, decode_responses=True)
-    import asyncio, broker
+    import asyncio, broker, inventory, psycopg, psycopg_pool
+
+    pool = inventory.worker_pool()
+    next_expiry = 0
 
     def process(event, cursor, offset, created_ms, backlog):
+        nonlocal next_expiry
         sid = event["sid"]
         key = "session:" + sid
         pipe = db.pipeline()
-        session, market, metrics = (
-            db.hgetall(key),
-            db.hgetall("market"),
-            db.hgetall("metrics"),
+        read = db.pipeline(transaction=False)
+        read.hgetall(key).hgetall("market").hgetall("metrics").hmget(
+            "competitor_delta", list(range(len(catalog)))
         )
+        session, market, metrics, deltas = read.execute()
         seq = json.loads(session.get("sequence", "[]"))
         activity = json.loads(session.get("activity", "[]"))
         interest = json.loads(session.get("interest", "{}"))
@@ -44,20 +48,33 @@ def worker():
         items = event["items"]
         arm = event["arm"]
         error = ""
+        duplicate = False
         if kind == "purchase":
-            if any(items.count(i) > stock[i] for i in items):
-                error = "Stock changed. Please check your bag."
-            elif sum(prices[i] for i in items) != event["total"]:
-                error = "Prices changed. Review your total and try again."
-            else:
-                for i in items:
-                    stock[i] -= 1
-                metrics[arm + "revenue"] = (
-                    int(metrics.get(arm + "revenue", 0)) + event["total"]
-                )
+            # Pre-migration Kafka messages have no client-generated reference.
+            if not event.get("order_key"):
+                event["order_key"] = cursor
+            try:
+                with pool.connection() as conn:
+                    error, duplicate = inventory.checkout(conn, event, prices)
+                    stock = inventory.levels(conn)
+                    if not error:
+                        count, total = conn.execute(
+                            "SELECT count(*),coalesce(sum(revenue),0) FROM experiment_results WHERE variant=%s AND kind='purchase'",
+                            (arm,),
+                        ).fetchone()
+                        metrics[arm + "purchase"] = count
+                        metrics[arm + "revenue"] = total
+            except (psycopg.Error, psycopg_pool.PoolTimeout):
+                # Never acknowledge an uncertain commit. Retrying the same key is safe.
+                if event.get("respond", True):
+                    pipe.rpush("reply:" + cursor, json.dumps({"retry": True}))
+                    pipe.expire("reply:" + cursor, 30)
+                pipe.set(broker.checkpoint, offset)
+                pipe.execute()
+                return
         history = [h for h in history if now - h[0] < 60]
         activity = [t for t in activity if now - t < 60]
-        if not error and kind != "sync":
+        if not error and not duplicate and kind != "sync":
             if kind == "view":
                 activity.append(now)
             for i in items:
@@ -77,14 +94,15 @@ def worker():
                     seq = (seq + [i])[-16:]
                 if kind in ("view", "cart", "purchase"):
                     history.append([now, i, dict(view=1, cart=3, purchase=5)[kind]])
-            if kind in ("view", "cart", "purchase"):
+            if kind in ("view", "cart"):
                 field = arm + kind
                 metrics[field] = int(metrics.get(field, 0)) + 1
         history = history[-2000:]
-        demand = [sum(w for _, j, w in history if j == i) for i in range(len(stock))]
-        delta = [
-            int(v or 0) for v in db.hmget("competitor_delta", list(range(len(stock))))
-        ]
+        demand = [0] * len(stock)
+        for _, j, w in history:
+            demand[j] += w
+        next_expiry = history[0][0] + 60 if history else float("inf")
+        delta = [int(v or 0) for v in deltas]
         changes = [change(*args) for args in zip(demand, stock, delta)]
         prices = [round(p[2] * (1 + changes[i] / 100)) for i, p in enumerate(catalog)]
         scores = predict(tuple(seq))
@@ -110,7 +128,7 @@ def worker():
             if a != b
         ]
         if os.getenv("DATABASE_URL") and (
-            changes or (not error and kind in ("prefer", "purchase", "view", "cart"))
+            changes or (not error and kind in ("prefer", "view", "cart"))
         ):
             pipe.xadd(
                 "ledger",
@@ -119,7 +137,11 @@ def worker():
                         dict(
                             event,
                             event_id=cursor,
-                            kind="rejected" if error else kind,
+                            kind=(
+                                "rejected"
+                                if error
+                                else "settled" if kind == "purchase" else kind
+                            ),
                             changes=changes,
                         )
                     )
@@ -127,7 +149,8 @@ def worker():
             )
         if kind == "prefer":
             pipe.hset(key, "preferences", json.dumps(event.get("preferences", {})))
-        pipe.zadd("sessions", {sid: now})
+        if offset is not None:
+            pipe.zadd("sessions", {sid: now})
         pipe.zremrangebyscore("sessions", 0, now - 1800)
         (
             pipe.zadd("repriced", {cursor + "-" + str(i): now for i, *_ in changes})
@@ -135,10 +158,11 @@ def worker():
             else None
         )
         pipe.zremrangebyscore("repriced", 0, now - 60)
-        pipe.lpush(
-            "latency",
-            max(0, int(time.time() * 1000) - created_ms),
-        )
+        if offset is not None:
+            pipe.lpush(
+                "latency",
+                max(0, int(time.time() * 1000) - created_ms),
+            )
         pipe.ltrim("latency", 0, 999)
         state = dict(
             backlog=backlog,
@@ -148,7 +172,8 @@ def worker():
             velocity=len(activity),
             demand=demand,
             rank=rank,
-            metrics=metrics,
+            version=int(now * 1000000),
+            replayed=duplicate,
             error=error,
         )
         pipe.hset(
@@ -172,12 +197,27 @@ def worker():
         )
         if metrics:
             pipe.hset("metrics", mapping=metrics)
-        pipe.set(broker.checkpoint, offset)
-        pipe.set("cursor", cursor)
-        pipe.set("reply:" + cursor, json.dumps(state), ex=30)
+        snapshot = {k: state[k] for k in ("prices", "stock", "demand", "version")}
+        pipe.set("market:snapshot", json.dumps(snapshot))
+        if offset is not None:
+            pipe.set(broker.checkpoint, offset)
+            pipe.set("cursor", cursor)
+            if event.get("respond", True):
+                pipe.rpush("reply:" + cursor, json.dumps(state))
+                pipe.expire("reply:" + cursor, 30)
         pipe.execute()
 
-    asyncio.run(broker.consume(db, process))
+    def idle():
+        if time.time() >= next_expiry:
+            process(
+                dict(sid="_timer", kind="sync", arm="B", items=[]),
+                "tick-" + str(time.time_ns()),
+                None,
+                0,
+                0,
+            )
+
+    asyncio.run(broker.consume(db, process, idle))
 
 
 if __name__ == "__main__":
